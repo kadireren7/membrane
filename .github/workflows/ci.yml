@@ -1114,16 +1114,27 @@ jobs:
       - name: Install dependencies
         run: |
           sudo apt-get update
-          sudo apt-get install -y cmake dpkg-dev libcurl4-openssl-dev
+          sudo apt-get install -y cmake dpkg-dev libcurl4-openssl-dev libvulkan-dev glslc \
+            spirv-headers
 
-      - name: Run scripts/build-release.sh (CPU backend)
+      # Both variants, like the official release: membrane_<v>_amd64.deb is
+      # the Vulkan-enabled build (CPU fallback), membrane-cpu_<v>_amd64.deb
+      # the CPU-only one. Before v1.2.1 this job built only the CPU variant.
+      - name: Run scripts/build-release.sh (CPU and Vulkan backends)
         run: |
-          bash scripts/build-release.sh --backend cpu --out-dir dist --jobs 2
+          bash scripts/build-release.sh --backend both --out-dir dist --jobs 2 || {
+            for f in /tmp/build-release-*-configure.log /tmp/build-release-*-build.log; do
+              [ -f "$f" ] && { echo "== $f (tail)"; tail -60 "$f"; }
+            done
+            exit 1
+          }
 
       - name: Verify real artifacts were produced
         run: |
           test -f dist/membrane-cpu_*.deb
           test -f dist/membrane-cpu_*.sbom.json
+          ls dist/membrane_*_amd64.deb
+          ls dist/membrane_*_amd64.sbom.json
           test -f dist/SHA256SUMS
           # SHA256SUMS records paths relative to dist/ itself (build-
           # release.sh generates it from inside $OUT_DIR) -- verifying
@@ -1176,7 +1187,9 @@ jobs:
   # its successor; the v1.0.0 script stays in the repository as history.)
   # (v1.2.0 release prep: release-v110-check is retired the same way and
   # release-v120-check, scripts/verify-release-v1.2.0.py, succeeds it.)
-  release-v120-check:
+  # (v1.2.1 release prep: release-v120-check is retired the same way and
+  # release-v121-check, scripts/verify-release-v1.2.1.py, succeeds it.)
+  release-v121-check:
     runs-on: ubuntu-latest
     permissions:
       contents: read
@@ -1185,8 +1198,8 @@ jobs:
         with:
           persist-credentials: false
           fetch-depth: 0
-      - name: Verify v1.2.0 release readiness
-        run: python3 scripts/verify-release-v1.2.0.py
+      - name: Verify v1.2.1 release readiness
+        run: python3 scripts/verify-release-v1.2.1.py
 
   # Mega Phase D, PR D3: validates the committed real-CUDA-hardware
   # evidence (results/cuda-backend/validation.json) and a handful of

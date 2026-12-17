@@ -23,7 +23,7 @@ runtimes such as llama.cpp, Ollama and vLLM; it does not replace them.
 ## Install & start
 
 **[Download the latest release](https://github.com/kadireren7/membrane/releases/latest)**,
-then pick the one file for your computer (`<version>` is the release number, currently `1.2.0`):
+then pick the one file for your computer (`<version>` is the release number, currently `1.2.1`):
 
 | Platform | Download |
 |---|---|
@@ -36,7 +36,7 @@ double-click or `dpkg -i` may not):
 
 ```bash
 cd ~/Downloads
-sudo apt install ./membrane_1.2.0_amd64.deb
+sudo apt install ./membrane_1.2.1_amd64.deb
 membrane --version
 ```
 
@@ -47,14 +47,14 @@ want a CPU-only package, `membrane-cpu_<version>_amd64.deb` installs the same wa
 if you like):
 
 ```bash
-tar -xzf membrane_1.2.0_macos_arm64.tar.gz
-./membrane_1.2.0_macos_arm64/bin/membrane --version
+tar -xzf membrane_1.2.1_macos_arm64.tar.gz
+./membrane_1.2.1_macos_arm64/bin/membrane --version
 ```
 
 **Windows.** Extract the ZIP (right-click, *Extract All*) and run it from PowerShell:
 
 ```powershell
-.\membrane_1.2.0_windows_x86_64\bin\membrane.exe --version
+.\membrane_1.2.1_windows_x86_64\bin\membrane.exe --version
 ```
 
 The macOS and Windows archives are currently **unsigned**, so Gatekeeper or SmartScreen
@@ -170,16 +170,16 @@ hardware picture but does not execute across multiple GPUs. Details:
 | Control | [Active control](docs/active-control.md) · [Adaptive runtime](docs/adaptive-runtime.md) · [Orchestration](docs/orchestration.md) |
 | Runtimes and API | [Support matrix](docs/support-matrix.md) · [API contract](docs/api-contract.md) · [Client compatibility](docs/client-compatibility.md) · [Integrations](docs/integrations.md) |
 | Trust | [Security model](docs/security-model.md) · [Model quality](docs/model-quality.md) · [Direct CLI, build options and measured results](docs/direct-cli-and-results.md) |
-| Project | [Brand](docs/brand.md) · [Release v1.2.0](docs/release-v1.2.0.md) · [Changelog](CHANGELOG.md) |
+| Project | [Brand](docs/brand.md) · [Release v1.2.1](docs/release-v1.2.1.md) · [Changelog](CHANGELOG.md) |
 
 ## Status and limitations
 
-Release: latest stable tag `v1.2.0` ([notes](docs/release-v1.2.0.md),
-[upgrading from v1.1](docs/upgrade-v1.1-to-v1.2.md)). Everything in it is additive:
+Release: latest stable tag `v1.2.1` ([notes](docs/release-v1.2.1.md),
+[upgrading from v1.1](docs/upgrade-v1.1-to-v1.2.md); v1.2.0 → v1.2.1 is a drop-in patch). Everything in it is additive:
 the OpenAI-compatible API v1, the `--json` shapes and existing configs are unchanged.
 
 - The OpenAI-compatible API is a subset, not the complete API.
-- macOS and Windows archives are unsigned; Windows is CPU only, and GPU backends there are not validated on real hardware.
+- macOS and Windows archives are unsigned. The Windows ZIP is CPU only; a Windows Vulkan build ran on one RTX 5060 laptop during the [2026-12 audit](docs/audits/stability-and-product-review.md) but is not shipped yet.
 - Ollama and vLLM support was validated against mock servers that follow the audited
   API shapes, not live daemons. Adaptive behavior was validated on a synthetic timeline.
 - Model quality depends on the model you choose; MEMBRANE manages the runtime, not

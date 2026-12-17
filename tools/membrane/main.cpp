@@ -1,3 +1,4 @@
+#include <cerrno>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
@@ -260,7 +261,7 @@ static void	print_usage(FILE *out)
 		"membrane-run --help.\n");
 }
 
-int	main(int argc, char **argv)
+static int	membrane_main(int argc, char **argv)
 {
 	std::vector<std::string>	args;
 	bool						want_json = false;
@@ -496,4 +497,26 @@ int	main(int argc, char **argv)
 	fprintf(stderr, "membrane: unknown command '%s'\n", args[0].c_str());
 	print_usage(stderr);
 	return (MEMBRANE_EXIT_CLI_ERROR);
+}
+
+/* Every command's stdout (above all `--json`, which scripts parse) is
+ * flushed here, while the whole program is still alive, instead of being
+ * left to the C runtime's exit-time flush; and a failed write is never
+ * reported as success. Stability audit (2026-12): a Windows CI run once
+ * received `observe --json` cut off after the first 4 KiB stdio buffer
+ * while the process exited 0. The cause was not reproduced; this makes
+ * such a failure loud instead of silent. A reader that stopped early
+ * (`membrane observe | head`, EPIPE) is not a failure. */
+int	main(int argc, char **argv)
+{
+	int	rc = membrane_main(argc, argv);
+
+	errno = 0;
+	if (fflush(stdout) != 0 && errno != EPIPE)
+	{
+		fprintf(stderr, "membrane: writing to standard output failed\n");
+		if (rc == MEMBRANE_EXIT_SUCCESS)
+			rc = MEMBRANE_EXIT_RUNTIME_ERROR;
+	}
+	return (rc);
 }
