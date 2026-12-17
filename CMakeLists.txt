@@ -164,6 +164,20 @@ add_library(membrane_core STATIC
   src/attntrace/attntrace3.c
 )
 target_include_directories(membrane_core PUBLIC include)
+# Stability audit (2026-12): quant_simd.c must reproduce ggml's reference
+# Q4_0/Q8_0 arithmetic bit-for-bit, and that reference rounds the product
+# and the sum separately (`x*id`, then `+ 8.5f` and a truncating cast).
+# GCC/Clang in GNU mode default to -ffp-contract=fast, which -- once the
+# scalar Q4_0 helper is inlined into the target("avx2,fma") wrapper in an
+# optimized build -- fuses them into one FMA with a single rounding and
+# changes the result exactly at .5 boundaries. That was the long-standing
+# Release-only test_quant_simd_parity failure. Disabling contraction for
+# this one file restores the reference semantics (MSVC does not contract
+# by default).
+if(CMAKE_C_COMPILER_ID MATCHES "GNU|Clang")
+  set_source_files_properties(src/quant/quant_simd.c
+    PROPERTIES COMPILE_OPTIONS "-ffp-contract=off")
+endif()
 # Mega Phase D, PR D5: "m" (the math library) is a POSIX/Unix-only
 # library NAME -- math functions live in the C runtime itself on
 # Windows (no separate libm.lib exists at all; MSVC's linker would

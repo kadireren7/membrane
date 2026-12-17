@@ -1440,10 +1440,22 @@ static bool	find_stop_match(const std::string &acc,
 struct s_nonstream_stop_ctx
 {
 	std::string						acc;
-	const std::vector<std::string>	*stops;
+	const std::vector<std::string>	*stops = NULL;	/* NULL/empty: none */
 	std::atomic<bool>				*cancel_flag;
 	bool							matched = false;
 	size_t							match_pos = 0;
+	/* Stability audit (2026-12): client-disconnect cancellation for the
+	 * non-streaming path. A non-streaming request used to keep decoding
+	 * until EOG/max_tokens after its client went away (only streaming
+	 * requests were cancelled). This callback runs on the SAME handler
+	 * thread that owns the request's socket (non-streaming generation is
+	 * synchronous inside the handler), so polling cpp-httplib's
+	 * Request::is_connection_closed() here -- a zero-timeout select() +
+	 * MSG_PEEK probe that never consumes data -- is race-free. It reuses
+	 * the existing per-step cancel_flag check in run_generation(), so
+	 * generation stops at the same safe point as a stop-sequence match. */
+	const httplib::Request			*http_req = NULL;
+	bool							disconnected = false;
 };
 
 static void	nonstream_stop_token_cb(const char *piece, size_t piece_len,
@@ -1455,10 +1467,17 @@ static void	nonstream_stop_token_cb(const char *piece, size_t piece_len,
 	ctx->acc.append(piece, piece_len);
 	size_t	match_pos;
 
-	if (find_stop_match(ctx->acc, *ctx->stops, &match_pos))
+	if (ctx->stops != NULL && !ctx->stops->empty()
+		&& find_stop_match(ctx->acc, *ctx->stops, &match_pos))
 	{
 		ctx->matched = true;
 		ctx->match_pos = match_pos;
+		ctx->cancel_flag->store(true, std::memory_order_relaxed);
+		return ;
+	}
+	if (ctx->http_req != NULL && ctx->http_req->is_connection_closed())
+	{
+		ctx->disconnected = true;
 		ctx->cancel_flag->store(true, std::memory_order_relaxed);
 	}
 }
@@ -2309,14 +2328,16 @@ static void	handle_chat_completions(s_membrane_server_model_state *st,
 	std::atomic<bool>		nonstream_stop_flag{false};
 	s_nonstream_stop_ctx	nonstream_stop_ctx;
 
-	if (!stop_sequences.empty())
-	{
-		nonstream_stop_ctx.stops = &stop_sequences;
-		nonstream_stop_ctx.cancel_flag = &nonstream_stop_flag;
-		gen_req.token_cb = nonstream_stop_token_cb;
-		gen_req.token_cb_ud = &nonstream_stop_ctx;
-		gen_req.cancel_flag = &nonstream_stop_flag;
-	}
+	/* Always wired now (stability audit): besides stop sequences, the
+	 * callback polls for a disconnected client -- see
+	 * s_nonstream_stop_ctx. The accumulated text is only used when a stop
+	 * sequence matched; otherwise gen_res.text is the response, as before. */
+	nonstream_stop_ctx.stops = &stop_sequences;
+	nonstream_stop_ctx.cancel_flag = &nonstream_stop_flag;
+	nonstream_stop_ctx.http_req = &req;
+	gen_req.token_cb = nonstream_stop_token_cb;
+	gen_req.token_cb_ud = &nonstream_stop_ctx;
+	gen_req.cancel_flag = &nonstream_stop_flag;
 	/* Mega Phase E, PR E1, Section 4 of the task: explicit request
 	 * lifecycle for the non-streaming path too -- a plain local (this
 	 * function has no concurrent reader of its own request's state,
@@ -2335,10 +2356,29 @@ static void	handle_chat_completions(s_membrane_server_model_state *st,
 		 * needed. */
 		decode_concurrency_ticket_t	decode_ticket(&st->decode_gate);
 
-		req_state = membrane_request_state_t::ACTIVE;
-		membrane_session_generate(&local_session, gen_req, &gen_res);
+		/* A client that disconnected while this request waited for a
+		 * decode slot is not served at all: no prompt decode, no
+		 * generation. Checked after admission so accounting is unchanged
+		 * (the ticket and the resident-slot counter are released on the
+		 * normal path below). */
+		if (req.is_connection_closed())
+			nonstream_stop_ctx.disconnected = true;
+		else
+		{
+			req_state = membrane_request_state_t::ACTIVE;
+			membrane_session_generate(&local_session, gen_req, &gen_res);
+		}
 	}
 	decode_slot_exit(slot);
+	if (nonstream_stop_ctx.disconnected)
+	{
+		/* Nobody is left to read a response: not an error, and not a
+		 * stop-sequence completion. */
+		req_state = membrane_request_state_t::CANCELLED;
+		(void)req_state;
+		res.status = 499;
+		return ;
+	}
 	/* A stop-sequence match sets gen_req.cancel_flag, so gen_res.cancelled
 	 * is true here too (ok is unaffected -- see runtime_session.h's own
 	 * doc comment) -- never treated as a real failure: a stop match is a

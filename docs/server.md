@@ -255,6 +255,23 @@ following request (streaming or not) to the same server works
 correctly immediately afterward — no leaked lock, no leaked thread, no
 corrupted session state.
 
+**Non-streaming cancellation (stability audit, 2026-12):** before this
+change a non-streaming request kept decoding until EOG or `max_tokens`
+after its client disconnected (observed against v1.2.0 by the
+translate.js bridge: `/v1/status` stayed `generating` for ~7 s after
+the client timed out). Non-streaming generation runs synchronously on
+the request's own handler thread, so its per-token callback now polls
+`cpp-httplib`'s `Request::is_connection_closed()` (a zero-timeout,
+non-consuming socket probe) and sets the same per-request cancel flag
+the decode loop already checks before every step. A request whose client
+disconnected while it waited for a decode slot is not decoded at all
+once the slot is granted. Prompt prefill is not interruptible (bounded
+by the prompt length). A client that half-closes its socket
+(`shutdown(SHUT_WR)`) right after sending the request is treated as
+disconnected; common HTTP clients do not do this. Regression check:
+`scripts/client-compat/check-nonstream-disconnect.py`, run by
+`scripts/package-acceptance.sh` on every packaged OS in CI.
+
 **UTF-8 safety:** a single generated token's own bytes do not always
 align to a complete UTF-8 character (common for CJK/emoji/accented
 text) — an internal accumulator holds back an incomplete trailing byte
@@ -608,12 +625,6 @@ claimed "tested".
   usage pattern (a single long-lived local backend, not a multi-tenant
   service under memory pressure from many idle models). Candidate for
   v0.5+.
-- A queued (not yet generating) request cannot be individually
-  cancelled by its own client disconnecting — cancellation (PR B2) only
-  covers a request that is ALREADY streaming/generating. A request still
-  waiting on the generation mutex has no separate polling point to
-  detect a dead client; implementing one would need a materially more
-  complex architecture for a rare case (this server has no continuous
-  batching, so the wait is normally short). Evaluated for PR B3,
-  deliberately deferred with this disclosure rather than silently
-  assumed to work.
+- A request waiting for a decode slot is not woken when its client
+  disconnects; it notices once the slot is granted and then exits
+  without decoding anything (see "Non-streaming cancellation" above).

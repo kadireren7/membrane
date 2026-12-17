@@ -86,7 +86,25 @@ membrane_service_probe_t	membrane_probe_service(void)
 
 	if (!ran || print_result.exit_code == 127)
 		probe.manager_available = false;
-	else if (print_result.exit_code == 0)
+	else if (print_result.exit_code != 0)
+	{
+		/* Stability audit (2026-12): `service install` only WRITES the
+		 * plist; the job is bootstrapped (loaded) by `service start`.
+		 * `launchctl print` therefore fails for a freshly installed,
+		 * never-started service -- treating that as "not installed" made
+		 * `membrane service start` refuse to run after every fresh
+		 * install (seen in the macos-metal-smoke CI log, hidden there by
+		 * continue-on-error). A MEMBRANE-managed plist on disk IS an
+		 * installed service, just not loaded yet. */
+		struct stat	st;
+
+		if (stat(membrane_launchd_plist_path().c_str(), &st) == 0)
+		{
+			probe.installed = true;
+			probe.active_state_raw = "not loaded";
+		}
+	}
+	else
 	{
 		probe.installed = true;
 		std::istringstream	iss(print_result.stdout_output);
