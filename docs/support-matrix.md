@@ -23,6 +23,15 @@ acceptance test (`scripts/package-acceptance.sh`) in CI; a backend is
 | macOS | `membrane_<version>_macos_arm64.tar.gz` | arm64 (Apple Silicon) | **no** (unsigned, not notarized) | CI: the extracted archive |
 | Windows | `membrane_<version>_windows_x86_64.zip` | x86_64 | **no** (unsigned) | CI: the extracted ZIP |
 
+**CPU requirement (x86-64 packages):** a CPU with AVX2, FMA and F16C (Intel
+Haswell / 2013 or newer, AMD Zen / 2017 or newer). Atom-class chips without AVX
+(some Celeron / Pentium Silver parts) are not supported by the packages; build
+from source there. Packages are pinned to this level with `MEMBRANE_PORTABLE_CPU`
+since the 2026-12 stability audit. Before that the level depended on the build
+machine: the v1.2.0 `.deb` files contain SSE2-only CPU code (slower than the
+hardware allows), and a CI build of the Windows ZIP could pick up AVX-512 (see
+`docs/audits/stability-and-product-review.md`).
+
 No Intel-Mac artifact (CI has no x86_64 macOS runner in use), no Windows on Arm,
 no `.pkg`, `.msi`, Homebrew, winget or Chocolatey package: none was built and
 tested, so none is offered.

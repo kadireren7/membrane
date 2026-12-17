@@ -567,9 +567,13 @@ jobs:
           fi
 
   # Stability audit (2026-12): test_quant_simd_parity is only built with
-  # MEMBRANE_ENABLE_LLAMA=ON (it needs ggml as its oracle) and its
-  # long-standing failure was Release-only, so no CI job ever ran it in
-  # the configuration where it failed. This job does, gating.
+  # MEMBRANE_ENABLE_LLAMA=ON (it needs ggml as its oracle) and the
+  # historical failure was reported only for build-release-cpu (configured
+  # with SOURCE_DATE_EPOCH set), a configuration no CI job ran. It did not
+  # reproduce on current code in three Release configurations on GitHub's
+  # Ubuntu runner (native, SOURCE_DATE_EPOCH/SSE-only, -ffp-contract=off;
+  # audit runs 49955173024 and 49955620362). This job keeps the release
+  # configuration (SOURCE_DATE_EPOCH + MEMBRANE_PORTABLE_CPU) gated.
   quant-parity-release:
     runs-on: ubuntu-latest
     permissions:
@@ -582,7 +586,7 @@ jobs:
       - name: Install dependencies
         run: sudo apt-get update && sudo apt-get install -y cmake libcurl4-openssl-dev zlib1g-dev
       - name: Configure (Release, llama enabled)
-        run: cmake -S . -B build-rel -DCMAKE_BUILD_TYPE=Release -DMEMBRANE_ENABLE_LLAMA=ON
+        run: SOURCE_DATE_EPOCH=$(git log -1 --format=%ct) cmake -S . -B build-rel -DCMAKE_BUILD_TYPE=Release -DMEMBRANE_ENABLE_LLAMA=ON -DMEMBRANE_PORTABLE_CPU=ON
       - name: Build parity tests
         run: cmake --build build-rel -j 2 --target test_quant_simd_parity
       - name: Run test_quant_simd_parity (Release)
@@ -741,7 +745,7 @@ jobs:
       - name: CPU configure
         run: |
           cmake -S . -B build-cpu-install \
-            -DMEMBRANE_ENABLE_LLAMA=ON -DCMAKE_BUILD_TYPE=Release
+            -DMEMBRANE_ENABLE_LLAMA=ON -DCMAKE_BUILD_TYPE=Release -DMEMBRANE_PORTABLE_CPU=ON
 
       # -j2, not unbounded -j: GitHub-hosted standard runners have 2
       # vCPUs / ~7 GiB RAM, and llama.cpp's largest translation units
@@ -997,6 +1001,19 @@ jobs:
       # docs/install.md and results/release-artifacts/manifest.json).
       - name: CPU build .deb package
         run: cd build-cpu-install && cpack -G DEB
+      # Stability audit (2026-12): the v1.2.0 .debs shipped an SSE2-only
+      # libggml-cpu.so (zero AVX/AVX2 instructions). Gate the packaged CPU
+      # code on the portable AVX2 level: some VEX (ymm) code, no AVX-512.
+      - name: Packaged ggml CPU code is AVX2, never AVX-512
+        run: |
+          LIB=$(find build-cpu-install -name 'libggml-cpu.so*' -type f | head -1)
+          test -n "$LIB"
+          objdump -d --no-show-raw-insn "$LIB" > /tmp/ggml-cpu.dis
+          YMM=$(grep -c 'ymm' /tmp/ggml-cpu.dis || true)
+          ZMM=$(grep -c -E 'zmm|%k[0-7]|%[xy]mm(1[6-9]|2[0-9]|3[01])' /tmp/ggml-cpu.dis || true)
+          echo "$LIB: ymm=$YMM zmm/opmask=$ZMM"
+          test "$YMM" -gt 1000
+          test "$ZMM" -eq 0
 
       - name: Upload CPU .deb artifact
         uses: actions/upload-artifact@v4
@@ -1008,7 +1025,7 @@ jobs:
       - name: Vulkan configure
         run: |
           cmake -S . -B build-vulkan-install \
-            -DMEMBRANE_ENABLE_LLAMA=ON -DGGML_VULKAN=ON \
+            -DMEMBRANE_ENABLE_LLAMA=ON -DGGML_VULKAN=ON -DMEMBRANE_PORTABLE_CPU=ON \
             -DCMAKE_BUILD_TYPE=Release
 
       - name: Vulkan build
@@ -1456,7 +1473,7 @@ jobs:
       - name: Configure (Vulkan)
         run: |
           cmake -S . -B build-vk \
-            -DMEMBRANE_ENABLE_LLAMA=ON -DGGML_VULKAN=ON -DCMAKE_BUILD_TYPE=Release \
+            -DMEMBRANE_ENABLE_LLAMA=ON -DGGML_VULKAN=ON -DCMAKE_BUILD_TYPE=Release -DMEMBRANE_PORTABLE_CPU=ON \
             -DCMAKE_TOOLCHAIN_FILE="$VCPKG_INSTALLATION_ROOT/scripts/buildsystems/vcpkg.cmake" \
             -DVCPKG_TARGET_TRIPLET=x64-windows \
             -DX_VCPKG_APPLOCAL_DEPS_INSTALL=ON
@@ -1513,7 +1530,7 @@ jobs:
       - name: Configure (CPU-only -- no discrete GPU on this runner)
         run: |
           cmake -S . -B build-windows-smoke \
-            -DMEMBRANE_ENABLE_LLAMA=ON -DCMAKE_BUILD_TYPE=Release \
+            -DMEMBRANE_ENABLE_LLAMA=ON -DCMAKE_BUILD_TYPE=Release -DMEMBRANE_PORTABLE_CPU=ON \
             -DCMAKE_TOOLCHAIN_FILE="$VCPKG_INSTALLATION_ROOT/scripts/buildsystems/vcpkg.cmake" \
             -DVCPKG_TARGET_TRIPLET=x64-windows \
             -DX_VCPKG_APPLOCAL_DEPS_INSTALL=ON
