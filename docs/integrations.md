@@ -64,6 +64,11 @@ JSON and uses it, and runs under the low-priority `translation` profile when
 given a client key. It is **not** an official translate.js integration; the
 translate.js maintainer has not yet validated it.
 
+An architecture note for a larger external application, a creative
+production platform with game, 3D, animation, video and audio studios, is in
+[integrations/creative-production-platform.md](integrations/creative-production-platform.md).
+It separates what MEMBRANE offers today (text models) from proposals.
+
 A feasibility note on serving a dedicated translation model (translate100,
 an M2M100-family encoder–decoder) is in
 [design/translate100-feasibility.md](design/translate100-feasibility.md).

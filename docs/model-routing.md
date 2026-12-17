@@ -112,7 +112,9 @@ are not delayed.
 The opt-in adaptive runtime ([adaptive-runtime.md](adaptive-runtime.md)) is
 unchanged. Its actions take effect through a model reload, and every load
 is planned under the budget (`apply_device_budget`, `budget_headroom`), so an
-adaptive change cannot exceed it. Manual settings remain authoritative.
+adaptive change is never *planned* beyond it. That rests on MEMBRANE's
+estimates, like every budget decision; it is not a measured upper bound.
+Manual settings remain authoritative.
 Budget pressure is **not** an input to the adaptive controller: there is no
 evidence it would help, so it was not added.
 
