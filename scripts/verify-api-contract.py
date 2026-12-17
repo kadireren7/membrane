@@ -184,16 +184,22 @@ def _c6():
 	"to every 503 (the real bug this PR's own concurrency-soak script "
 	"found in itself, not in MEMBRANE)")
 def _c7():
-	text = SERVER_CPP.read_text()
-	# The header must be set immediately before the SERVER_BUSY send,
-	# and NO_FEASIBLE_CONTEXT's own send call must not also set it.
-	idx_retry = text.find('set_header("Retry-After"')
-	idx_busy = text.find('"SERVER_BUSY"')
-	idx_nofeasible_block = text.find('"NO_FEASIBLE_CONTEXT"')
-	ok = (idx_retry != -1 and idx_busy != -1 and idx_nofeasible_block != -1
-		and abs(idx_busy - idx_retry) < 200)
-	return ok, ("Retry-After set immediately before SERVER_BUSY only" if ok
-		else "could not confirm Retry-After is scoped to SERVER_BUSY only")
+	text = SERVER_CPP.read_text(encoding="utf-8")
+	# Every Retry-After must be set right before a TRANSIENT refusal:
+	# SERVER_BUSY, or (v1.3) WORKLOAD_QUEUE_FULL (429). A permanent one --
+	# NO_FEASIBLE_CONTEXT, RESOURCE_BUDGET_EXCEEDED -- must never get it.
+	transient = ('"SERVER_BUSY"', '"WORKLOAD_QUEUE_FULL"')
+	pos = [i for i in range(len(text))
+		if text.startswith('set_header("Retry-After"', i)]
+	ok = bool(pos) and '"SERVER_BUSY"' in text
+	for i in pos:
+		window = text[i:i + 400]
+		if not any(t in window for t in transient) \
+			or '"NO_FEASIBLE_CONTEXT"' in window \
+			or '"RESOURCE_BUDGET_EXCEEDED"' in window:
+			ok = False
+	return ok, ("every Retry-After precedes SERVER_BUSY or WORKLOAD_QUEUE_FULL"
+		if ok else "a Retry-After is not scoped to a transient refusal")
 
 
 @check("new scripts are syntactically valid (py_compile / node --check)")
@@ -220,11 +226,17 @@ def _c9():
 	return ok, f"shas={shas}"
 
 
-@check("live MEMBRANE_VERSION is v0.4.0 (bumped by PR C4)")
+@check("live MEMBRANE_VERSION is a release version and matches CITATION.cff")
 def _c10():
+	# Not pinned to one release (v1.3: one verifier, scripts/verify-release.py,
+	# owns release-specific checks); consistency is what this script needs.
 	text = (REPO_ROOT / "tools" / "membrane-run" / "product_cli.h").read_text()
 	m = re.search(r'#\s*define\s+MEMBRANE_VERSION\s+"([^"]+)"', text)
-	ok = m is not None and m.group(1) == "1.2.1"
+	cff = (Path(__file__).resolve().parent.parent / "CITATION.cff").read_text()
+	c = re.search(r'^version:\s*"([^"]+)"', cff, re.M)
+	ok = m is not None and c is not None \
+		and re.fullmatch(r"\d+\.\d+\.\d+", m.group(1)) is not None \
+		and m.group(1) == c.group(1)
 	return ok, f"MEMBRANE_VERSION={m.group(1) if m else '(not found)'}"
 
 

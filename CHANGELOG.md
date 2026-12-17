@@ -1,5 +1,24 @@
 # Changelog
 
+## [1.3.0] — 2026-12-17 — sharing local inference within limits
+
+Additive over v1.2.1 (API v1, `--json` shapes, `server.json` and data
+locations unchanged; one behavior change: a non-zero `temperature` now
+samples). Release notes: [docs/release-v1.3.0.md](docs/release-v1.3.0.md);
+design: [docs/design/workload-engine.md](docs/design/workload-engine.md).
+
+- Grammar-enforced `response_format` (`json_object`, JSON Schema subset) with
+  independent validation; real `temperature`/`top_p`/`top_k`/`seed` sampling.
+- Resource budgets (`membrane budget`), a reservation ledger and admission
+  decisions (`admitted`/`queued`/`rejected_*`), budget-aware `plan`.
+- Workload profiles and client keys (`membrane profile`), a priority scheduler
+  with aging, per-profile queues and deadlines, `membrane workloads`.
+- Opt-in local calibration of model and context memory (`membrane calibrate`).
+- `"model": "auto"` routing over a profile's candidates, opt-in bounded
+  fallback, output contracts, GPU-aware deferral of background work (NVML).
+- NVML free VRAM on NVIDIA; clear AVX2 startup check; one release verifier
+  (`scripts/verify-release.py`) for every release.
+
 ## [1.2.1] — 2026-12-17 — stability and packaging fixes
 
 Patch over v1.2.0 (API v1, `--json` shapes, `server.json` and data locations

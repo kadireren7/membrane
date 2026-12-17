@@ -1,0 +1,99 @@
+{
+  "entries": [
+    {
+      "context_points": [
+        {
+          "ctx": 512,
+          "observed_bytes": 16375808,
+          "theoretical_bytes": 14680064
+        },
+        {
+          "ctx": 1024,
+          "observed_bytes": 23687168,
+          "theoretical_bytes": 29360128
+        },
+        {
+          "ctx": 2048,
+          "observed_bytes": 39878656,
+          "theoretical_bytes": 58720256
+        },
+        {
+          "ctx": 4096,
+          "observed_bytes": 71196672,
+          "theoretical_bytes": 117440512
+        }
+      ],
+      "decode_tok_per_s": 21.92368456750736,
+      "evaluation": {
+        "calibrated": {
+          "mean_abs_error_bytes": 5042313,
+          "mean_rel_error": 0.11228958284002796,
+          "points": [
+            {
+              "ctx": 1024,
+              "error_bytes": 2943932,
+              "estimate_bytes": 26631100,
+              "observed_bytes": 23687168
+            },
+            {
+              "ctx": 4096,
+              "error_bytes": 7140694,
+              "estimate_bytes": 78337366,
+              "observed_bytes": 71196672
+            }
+          ],
+          "underestimates": 0,
+          "worst_underestimate_rel": 0.0
+        },
+        "method": "fit on train contexts, predict held-out contexts",
+        "ok": true,
+        "theoretical": {
+          "mean_abs_error_bytes": 25958400,
+          "mean_rel_error": 0.4445087831483186,
+          "points": [
+            {
+              "ctx": 1024,
+              "error_bytes": 5672960,
+              "estimate_bytes": 29360128,
+              "observed_bytes": 23687168
+            },
+            {
+              "ctx": 4096,
+              "error_bytes": 46243840,
+              "estimate_bytes": 117440512,
+              "observed_bytes": 71196672
+            }
+          ],
+          "underestimates": 0,
+          "worst_underestimate_rel": 0.0
+        },
+        "train_ctx": [
+          512,
+          2048
+        ]
+      },
+      "fit": {
+        "base_bytes": 8512520.904347826,
+        "margin": 1.1,
+        "per_token_bytes": 15357.982608695653
+      },
+      "key": {
+        "backend": "CPU",
+        "cpu": "AMD Ryzen 7 260 w/ Radeon 780M Graphics",
+        "gpu_layers": 0,
+        "gpus": "",
+        "membrane_version": "1.2.1",
+        "model_bytes": 1117320736,
+        "model_mtime_ns": 1797469973000000000,
+        "model_path": "<models>/qwen2.5-1.5b-instruct-q4_k_m.gguf",
+        "ram_gib": 15
+      },
+      "load_ms": 869.8829000000001,
+      "measured_at": "2026-12-17T14:25:26Z",
+      "model_host_bytes": 1646288896,
+      "model_theoretical_bytes": 1111370240,
+      "prompt_tok_per_s": 186.64355101770562
+    }
+  ],
+  "schema_version": 1
+}

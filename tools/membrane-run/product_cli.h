@@ -18,7 +18,7 @@
 /* Single authoritative version string -- referenced by product_cli.cpp
  * (--version/--help) and main.cpp (startup summary, JSON output) so
  * a release version bump only needs to change this one line. */
-# define MEMBRANE_VERSION "1.2.1"
+# define MEMBRANE_VERSION "1.3.0"
 
 /* Phase 11A: --kv adaptive's CLI-level request value -- NOT a real
  * storage type (kv_store_telemetry.h's MEMBRANE_KV_STORE_NATIVE/Q8/Q5
@@ -276,6 +276,13 @@ typedef struct s_membrane_run_opts
 	 * defaulted/invented if omitted (Section 6: "Do not invent 2048
 	 * silently"). */
 	int			want_inspect_model;	/* --inspect-model */
+
+	/* v1.3 (Milestone O): an optional device-memory budget. When set,
+	 * the GPU planner sees min(device free, device_budget_bytes) as the
+	 * free VRAM, so offload is chosen within the budget. Set only by
+	 * the server from budget.json; never a CLI flag of membrane-run. */
+	int			has_device_budget;
+	uint64_t	device_budget_bytes;
 }	membrane_run_opts_t;
 
 void	membrane_run_usage(FILE *out);

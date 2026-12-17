@@ -36,6 +36,13 @@
 #include "server_config.h"
 #include "adaptive_controller.h"
 #include "structured_output.h"
+#include "workload_engine.h"
+#include "calibration.h"
+#include "server_runtime.h"
+#include "sha256.h"
+
+#include <chrono>
+#include <deque>
 
 #include <sys/stat.h>
 
@@ -134,6 +141,23 @@ static int	membrane_max_concurrent_decode(void)
 			return (parsed);
 	}
 	return (MEMBRANE_DEFAULT_MAX_CONCURRENT_DECODE);
+}
+
+/* v1.3 (Milestone P): the decode-slot scheduler's clock and aging step.
+ * A waiting request gains one priority point per AGING_MS, so the
+ * built-in background profile (10) outranks a brand-new interactive
+ * request (100) after 45 s of waiting: background work is delayed, never
+ * starved. */
+# define MEMBRANE_SCHED_AGING_MS		500
+/* How long a request whose memory estimate does not fit YET (other
+ * requests hold the budget) may wait for headroom when it set no
+ * deadline of its own. */
+# define MEMBRANE_BUDGET_WAIT_MS		120000
+
+static int64_t	steady_ms(void)
+{
+	return ((int64_t)std::chrono::duration_cast<std::chrono::milliseconds>(
+		std::chrono::steady_clock::now().time_since_epoch()).count());
 }
 
 /* Mega Phase E, PR E2, Section 10 of the task: "start conservatively --
@@ -319,6 +343,7 @@ struct s_model_slot
 	bool						model_loaded = false;
 	std::string					loaded_name;
 	membrane_model_session_t	session;
+	s_membrane_calib_key		calib_key;	/* v1.3: set at load */
 	std::string					cached_chat_template;	/* valid iff
 										 * model_loaded is true and refers
 										 * to `loaded_name` -- see PR E1's
@@ -390,7 +415,11 @@ struct s_membrane_server_model_state
 										 * this, never proactively loaded */
 
 	request_admission_gate_t	admission_gate{membrane_max_pending_chat_requests()};
-	decode_concurrency_gate_t	decode_gate{membrane_max_concurrent_decode()};
+	/* v1.3 (Milestone P): replaces the FIFO decode_concurrency_gate_t
+	 * with the same global capacity but priority + aging order and
+	 * bounded per-profile queues (workload_engine.h). */
+	membrane_scheduler_t		scheduler{membrane_max_concurrent_decode(),
+			MEMBRANE_SCHED_AGING_MS, steady_ms};
 
 	/* Mega Phase E, PR E2, Section 10-12: residency_mtx guards ONLY the
 	 * brief slot-SELECTION step (which slot serves a given model name --
@@ -560,6 +589,271 @@ static membrane_server_overrides_t	current_overrides(void)
 	return (cached);
 }
 
+/*
+ * v1.3 (Milestones O and P): budget.json + workloads.json. Re-read when
+ * their (mtime, size) changes, and in any case at most one second after
+ * the last read: file mtimes can have one-second resolution, so two
+ * edits within the same second would otherwise be missed (found in the
+ * real smoke). Both files are tiny. A file that exists but is invalid
+ * makes ok=false and every chat request is refused with
+ * WORKLOAD_CONFIG_INVALID -- never "no budget" by accident.
+ */
+struct s_workload_policy
+{
+	bool						ok = true;
+	std::string					error;
+	s_membrane_budget			budget;
+	bool						budget_present = false;
+	s_membrane_workload_config	cfg;
+};
+
+static s_workload_policy	current_workload_policy(void)
+{
+	static std::mutex			mtx;
+	static bool					init = false;
+	static int64_t				bm = -1;
+	static int64_t				wm = -1;
+	static int64_t				loaded_at = 0;
+	static s_workload_policy	cached;
+	std::string					bp = membrane_budget_path();
+	std::string					wp = membrane_workloads_path();
+	struct stat					sb;
+	int64_t						b = -2;
+	int64_t						w = -2;
+	int64_t						now = steady_ms();
+	std::lock_guard<std::mutex>	lock(mtx);
+
+	if (!bp.empty() && stat(bp.c_str(), &sb) == 0)
+		b = membrane_stat_mtime_ns(sb) ^ ((int64_t)sb.st_size << 1);
+	if (!wp.empty() && stat(wp.c_str(), &sb) == 0)
+		w = membrane_stat_mtime_ns(sb) ^ ((int64_t)sb.st_size << 1);
+	if (init && b == bm && w == wm && now - loaded_at < 1000)
+		return (cached);
+	init = true;
+	bm = b;
+	wm = w;
+	loaded_at = now;
+	cached = s_workload_policy();
+	cached.cfg.profiles = membrane_builtin_profiles();
+	{
+		bool		wpresent = false;
+		std::string	err;
+
+		if (!membrane_budget_load(bp, &cached.budget, &cached.budget_present,
+				&err) || !membrane_workload_config_load(wp, &cached.cfg,
+				&wpresent, &err))
+		{
+			cached.ok = false;
+			cached.error = err;
+		}
+	}
+	return (cached);
+}
+
+/* One ledger per server process (one server per process). */
+static membrane_resource_ledger_t	&server_ledger(void)
+{
+	static membrane_resource_ledger_t	ledger;
+
+	return (ledger);
+}
+
+static uint64_t	budget_headroom(uint64_t max, uint64_t keep_free, uint64_t used)
+{
+	uint64_t	limit = max - keep_free;
+
+	return (used >= limit ? 0 : limit - used);
+}
+
+/* The device part of the budget reaches the existing GPU planner as a
+ * cap on free VRAM (runtime_session.cpp, DEVICE_BUDGET_APPLIED). */
+static void	apply_device_budget(membrane_run_opts_t *o)
+{
+	s_workload_policy	pol = current_workload_policy();
+	uint64_t			h = 0;
+	uint64_t			d = 0;
+
+	if (!pol.ok || pol.budget.max_device_memory_bytes == 0)
+		return ;
+	server_ledger().totals(&h, &d);
+	o->has_device_budget = 1;
+	o->device_budget_bytes = budget_headroom(pol.budget.max_device_memory_bytes,
+		pol.budget.reserved_device_memory_bytes, d);
+}
+
+/* v1.3 (Milestone Q): the identity a calibration must match to be used
+ * for this loaded model. Same function `membrane calibrate` uses. */
+static s_membrane_calib_key	calib_key_for(const membrane_model_session_t &s,
+				const std::string &path)
+{
+	s_membrane_calib_key	k;
+	membrane_host_meminfo_t	mi;
+	struct stat				sb;
+
+	k.cpu = membrane_calib_cpu_identity();
+	for (size_t i = 0; i < ggml_backend_dev_count(); i++)
+	{
+		ggml_backend_dev_t	d = ggml_backend_dev_get(i);
+
+		if (ggml_backend_dev_type(d) != GGML_BACKEND_DEVICE_TYPE_GPU)
+			continue ;
+		if (!k.gpus.empty())
+			k.gpus += "; ";
+		k.gpus += ggml_backend_dev_description(d);
+	}
+	membrane_read_host_meminfo(&mi);
+	k.ram_gib = mi.ok ? (mi.total_bytes + (1ull << 29)) >> 30 : 0;
+	k.backend = (s.loaded_gpu_layers > 0 && !s.device_storage.empty())
+		? ggml_backend_dev_name(s.device_storage[0]) : "CPU";
+	k.membrane_version = MEMBRANE_VERSION;
+	k.model_path = path;
+	if (stat(path.c_str(), &sb) == 0)
+	{
+		k.model_bytes = (uint64_t)sb.st_size;
+		k.model_mtime_ns = membrane_stat_mtime_ns(sb);
+	}
+	k.gpu_layers = s.loaded_gpu_layers;
+	return (k);
+}
+
+s_membrane_calib_key	membrane_server_calib_key(
+							const membrane_model_session_t &s,
+							const std::string &path)
+{
+	return (calib_key_for(s, path));
+}
+
+/* calibration.json, reloaded when it changes (checked at most once a
+ * second). An unreadable file is ignored: calibration only refines
+ * estimates, and the theoretical estimate stays in force without it. */
+static bool	find_calibration(const s_membrane_calib_key &k,
+				s_membrane_calib_entry *out)
+{
+	static std::mutex							mtx;
+	static int64_t								stamp = -1;
+	static int64_t								checked_at = -100000;
+	static std::vector<s_membrane_calib_entry>	cached;
+	std::lock_guard<std::mutex>					lock(mtx);
+	int64_t										now = steady_ms();
+
+	if (now - checked_at >= 1000)
+	{
+		std::string	p = membrane_calibration_path();
+		struct stat	sb;
+		int64_t		st = -2;
+
+		checked_at = now;
+		if (!p.empty() && stat(p.c_str(), &sb) == 0)
+			st = membrane_stat_mtime_ns(sb) ^ ((int64_t)sb.st_size << 1);
+		if (st != stamp)
+		{
+			bool		present = false;
+			std::string	err;
+
+			stamp = st;
+			if (!membrane_calibration_load(p, &cached, &present, &err))
+				cached.clear();
+		}
+	}
+	for (const auto &e : cached)
+		if (membrane_calib_key_diff(e.key, k).empty())
+			return (*out = e, true);
+	return (false);
+}
+
+static double	offload_fraction(const membrane_model_session_t &s)
+{
+	int32_t	nl = s.model != NULL ? llama_model_n_layer(s.model) : 0;
+
+	if (nl <= 0 || s.loaded_gpu_layers <= 0)
+		return (0.0);
+	return (s.loaded_gpu_layers >= nl ? 1.0 : (double)s.loaded_gpu_layers / nl);
+}
+
+static s_membrane_estimate	model_weight_estimate(
+				const membrane_model_session_t &s,
+				const s_membrane_calib_key &k)
+{
+	s_membrane_estimate		e;
+	s_membrane_calib_entry	cal;
+	uint64_t				total = s.model != NULL ? llama_model_size(s.model) : 0;
+
+	e.known = total > 0;
+	e.device_bytes = (uint64_t)((double)total * offload_fraction(s));
+	e.host_bytes = total - e.device_bytes;
+	e.provenance = "estimated: loaded tensor bytes, split by offloaded layers";
+	if (e.known && find_calibration(k, &cal)
+		&& cal.model_host_bytes > e.host_bytes)
+	{
+		e.host_bytes = cal.model_host_bytes;
+		e.provenance = "calibrated " + cal.measured_at + ": measured process "
+			"memory of the loaded model (RAM); VRAM part estimated";
+	}
+	return (e);
+}
+
+/* Upper bound for one request's own context: f16 KV for (prompt bytes +
+ * max_tokens + 8) tokens -- a token is never shorter than one byte -- and
+ * never more than the model's context. Compute buffers are NOT included;
+ * docs/resource-budgets.md says so. */
+static s_membrane_estimate	request_kv_estimate(
+				const membrane_model_session_t &s,
+				const s_membrane_calib_key &k, size_t prompt_bytes,
+				int max_tokens, int64_t model_max_ctx)
+{
+	s_membrane_estimate		e;
+	s_membrane_calib_entry	cal;
+	model_shape_t			sh;
+	uint64_t			ctx = (uint64_t)prompt_bytes + (uint64_t)max_tokens + 8;
+	uint64_t			kv;
+
+	if (s.model == NULL)
+		return (e);
+	membrane_read_model_shape(s.model, &sh);
+	if (model_max_ctx > 0 && ctx > (uint64_t)model_max_ctx)
+		ctx = (uint64_t)model_max_ctx;
+	if (ctx > UINT32_MAX)
+		ctx = UINT32_MAX;
+	kv = membrane_native_kv_bytes(sh, (uint32_t)ctx);
+	e.known = kv > 0;
+	e.device_bytes = (uint64_t)((double)kv * offload_fraction(s));
+	e.host_bytes = kv - e.device_bytes;
+	e.provenance = "estimated upper bound: f16 KV cache for prompt bytes + "
+		"max_tokens; compute buffers not included";
+	/* Milestone Q: a matching local calibration replaces the RAM part with
+	 * the measured context memory (KV + compute buffers) fitted over
+	 * context size, +10%, never below the theoretical figure. */
+	if (e.known && find_calibration(k, &cal))
+	{
+		e.host_bytes = membrane_calib_estimate(cal, ctx, e.host_bytes);
+		e.provenance = "calibrated " + cal.measured_at + ": measured context "
+			"memory fitted over context size, +10% (RAM); VRAM part "
+			"estimated";
+	}
+	return (e);
+}
+
+/* Last 32 admission decisions, for GET /membrane/v1/workloads. Never any
+ * prompt or output text. */
+static std::mutex		g_decisions_mtx;
+static std::deque<json>	g_decisions;
+
+static void	log_decision(const json &d)
+{
+	std::lock_guard<std::mutex>	g(g_decisions_mtx);
+
+	g_decisions.push_back(d);
+	while (g_decisions.size() > 32)
+		g_decisions.pop_front();
+}
+
+struct s_workload_admission
+{
+	membrane_sched_ticket_t			sched;
+	membrane_reservation_ticket_t	reservation;
+	json							explain;
+};
+
 static void	apply_overrides(membrane_run_opts_t *o,
 				const membrane_server_overrides_t &ov)
 {
@@ -605,6 +899,13 @@ static void	fill_auto_opts(membrane_run_opts_t *o, const char *model_path,
 	o->gen_tokens = gen_tokens;
 	o->quiet = 1;
 	apply_overrides(o, current_overrides());
+	apply_device_budget(o);
+}
+
+void	membrane_server_auto_opts(membrane_run_opts_t *o, const char *model_path,
+			int gen_tokens)
+{
+	fill_auto_opts(o, model_path, gen_tokens);
 }
 
 static int	membrane_kv_precision_name_to_json(int mode,
@@ -682,6 +983,7 @@ static bool	try_load_one(membrane_runtime_t *rt, s_model_slot *slot,
 	membrane_host_meminfo_t		host;
 	membrane_ctxauto_outcome_t	ctxauto;
 	membrane_server_overrides_t	ov = current_overrides();
+	s_workload_policy			pol = current_workload_policy();
 
 	if (ov.has_context)
 	{
@@ -694,6 +996,18 @@ static bool	try_load_one(membrane_runtime_t *rt, s_model_slot *slot,
 	else
 	{
 		membrane_read_host_meminfo(&host);
+		/* v1.3 (Milestone O): a host budget caps the available RAM the
+		 * existing planner sees; an unreadable figure stays unknown. */
+		if (pol.ok && pol.budget.max_host_ram_bytes > 0 && host.ok)
+		{
+			uint64_t	hh = 0;
+			uint64_t	dd = 0;
+
+			server_ledger().totals(&hh, &dd);
+			host.available_bytes = std::min<uint64_t>(host.available_bytes,
+				budget_headroom(pol.budget.max_host_ram_bytes,
+					pol.budget.reserved_host_ram_bytes, hh));
+		}
 		if (!membrane_resolve_ctx_auto(o, first_prompt, host, &ctxauto)
 			|| !ctxauto.rec.ok)
 		{
@@ -704,6 +1018,21 @@ static bool	try_load_one(membrane_runtime_t *rt, s_model_slot *slot,
 			return (false);
 		}
 		o.ctx = (uint32_t)ctxauto.rec.recommended_context;
+	}
+	if (pol.ok && pol.budget.context_limit > 0
+		&& o.ctx > (uint32_t)pol.budget.context_limit)
+	{
+		if (ov.has_context)
+		{
+			*err_code = "RESOURCE_BUDGET_EXCEEDED";
+			*err_message = "the applied context override ("
+				+ std::to_string(o.ctx) + ") is larger than the budget's "
+				"context_limit (" + std::to_string(pol.budget.context_limit)
+				+ ") -- change one of them";
+			*http_status = 503;
+			return (false);
+		}
+		o.ctx = (uint32_t)pol.budget.context_limit;
 	}
 
 	membrane_model_session_t	session;
@@ -717,7 +1046,27 @@ static bool	try_load_one(membrane_runtime_t *rt, s_model_slot *slot,
 		*http_status = 500;
 		return (false);
 	}
+	/* v1.3 (Milestone O): the loaded weights are reserved once for this
+	 * model. Over budget (the planner fitted the device part, but the
+	 * host part or other models leave no room): unload, explain. */
+	{
+		s_membrane_budget_decision	d = server_ledger().reserve_model(
+				entry.name, model_weight_estimate(session,
+					calib_key_for(session, entry.path)));
+
+		if (d.outcome != membrane_admission_t::ADMITTED)
+		{
+			membrane_model_close(&session);
+			*err_code = "RESOURCE_BUDGET_EXCEEDED";
+			*err_message = "loading '" + entry.name + "' does not fit the "
+				"resource budget: " + d.reason + " (see `membrane budget "
+				"status`)";
+			*http_status = 503;
+			return (false);
+		}
+	}
 	slot->session = session;
+	slot->calib_key = calib_key_for(session, entry.path);
 	slot->model_loaded = true;
 	slot->loaded_name = entry.name;
 	return (true);
@@ -842,6 +1191,7 @@ static s_model_slot	*acquire_model_slot(s_membrane_server_model_state *st,
 		}
 		slot->model_state.store(MEMBRANE_MODEL_STATE_UNLOADING,
 			std::memory_order_relaxed);
+		server_ledger().release_model(slot->loaded_name);
 		membrane_model_close(&slot->session);
 		slot->model_loaded = false;
 		slot->loaded_name.clear();
@@ -1269,6 +1619,7 @@ static void	handle_unload_model(s_membrane_server_model_state *st,
 	}
 	target->model_state.store(MEMBRANE_MODEL_STATE_UNLOADING,
 		std::memory_order_relaxed);
+	server_ledger().release_model(model_name);
 	membrane_model_close(&target->session);
 	target->model_loaded = false;
 	target->loaded_name.clear();
@@ -1315,11 +1666,25 @@ static void	handle_capabilities(s_membrane_server_model_state *st,
 	j["response_format"] = {"text", "json_object", "json_schema"};
 	j["structured_output"] = {{"enforcement", "grammar"},
 		{"post_validation", true}, {"streaming", false},
-		{"json_schema_subset", "docs/structured-output.md"}};
+		{"json_schema_subset", "docs/structured-output.md"},
+		/* raised by structured_output.cpp, listed here so clients (and
+		 * the API-contract check) can see them */
+		{"error_codes", {"UNSUPPORTED_RESPONSE_FORMAT", "UNSUPPORTED_SCHEMA",
+			"SCHEMA_TOO_COMPLEX", "UNSUPPORTED_STREAMING_RESPONSE_FORMAT",
+			"GRAMMAR_COMPILE_FAILED", "STRUCTURED_OUTPUT_INVALID"}}};
 	j["sampling"] = {{"default", "greedy"}, {"parameters",
 		{"temperature", "top_p", "top_k", "seed"}}};
 	j["tool_calling"] = false;
 	j["embeddings"] = false;
+	/* v1.3: see docs/resource-budgets.md and docs/workload-profiles.md. */
+	j["workloads"] = {{"endpoint", "/membrane/v1/workloads"},
+		{"profile_header", "X-Membrane-Profile"},
+		{"deadline_header", "X-Membrane-Deadline-Ms"},
+		{"identity", "a configured client key (Authorization: Bearer) "
+			"selects a profile; without one, a request may only lower its "
+			"priority"},
+		{"budgets", "admission limits on MEMBRANE's own estimated usage, "
+			"not operating-system limits"}};
 
 	membrane_gpu_device_info_t	devices[MEMBRANE_GPU_MAX_DEVICES];
 	size_t						n_devices = membrane_gpu_list_devices(devices,
@@ -1561,6 +1926,10 @@ struct s_nonstream_stop_ctx
 	 * generation stops at the same safe point as a stop-sequence match. */
 	const httplib::Request			*http_req = NULL;
 	bool							disconnected = false;
+	/* v1.3 (Milestone P4): an absolute steady_ms() deadline (0 = none);
+	 * generation stops at the next token once it passes. */
+	int64_t							deadline_ms = 0;
+	bool							deadline_hit = false;
 };
 
 static void	nonstream_stop_token_cb(const char *piece, size_t piece_len,
@@ -1583,6 +1952,12 @@ static void	nonstream_stop_token_cb(const char *piece, size_t piece_len,
 	if (ctx->http_req != NULL && ctx->http_req->is_connection_closed())
 	{
 		ctx->disconnected = true;
+		ctx->cancel_flag->store(true, std::memory_order_relaxed);
+		return ;
+	}
+	if (ctx->deadline_ms > 0 && steady_ms() >= ctx->deadline_ms)
+	{
+		ctx->deadline_hit = true;
 		ctx->cancel_flag->store(true, std::memory_order_relaxed);
 	}
 }
@@ -1609,6 +1984,9 @@ struct s_stream_worker_ctx
 	const std::vector<std::string>	*stop_sequences = NULL;
 	std::string					full_acc;
 	bool						stop_matched = false;
+	int64_t						deadline_ms = 0;	/* v1.3, see the
+											 * non-streaming twin above */
+	bool						deadline_hit = false;
 };
 
 /* The one bridge from the push-based decode loop (this runs on the
@@ -1620,6 +1998,11 @@ static void	stream_token_cb(const char *piece, size_t piece_len, int step,
 	(void)step;
 	s_stream_worker_ctx	*wctx = (s_stream_worker_ctx *)user_data;
 
+	if (wctx->deadline_ms > 0 && steady_ms() >= wctx->deadline_ms)
+	{
+		wctx->deadline_hit = true;
+		wctx->cancel_flag->store(true, std::memory_order_relaxed);
+	}
 	wctx->utf8_pending.append(piece, piece_len);
 	size_t	incomplete = membrane_utf8_incomplete_suffix_len(wctx->utf8_pending);
 	size_t	emit_len = wctx->utf8_pending.size() - incomplete;
@@ -1781,6 +2164,11 @@ struct s_stream_request_state
 	 * state.h's own top comment describes). */
 	std::atomic<membrane_request_state_t>	req_state{
 			membrane_request_state_t::QUEUED};
+	/* v1.3 (Milestones O/P): admitted in handle_chat_completions() BEFORE
+	 * the stream starts (so queue/budget/deadline refusals are real HTTP
+	 * statuses); released by the worker right after generation. */
+	s_workload_admission		adm;
+	int64_t						deadline_ms = 0;
 
 	s_stream_request_state() : queue(&cancel_flag) {}
 };
@@ -1810,6 +2198,7 @@ static void	stream_worker_fn(std::shared_ptr<s_stream_request_state> state)
 	 * already true). gen_cancel_flag is a separate flag with no such
 	 * side effect on the queue. */
 	wctx.cancel_flag = &state->gen_cancel_flag;
+	wctx.deadline_ms = state->deadline_ms;
 
 	membrane_generation_request_t	gen_req = {};
 	membrane_generation_result_t	gen_res;
@@ -1834,16 +2223,12 @@ static void	stream_worker_fn(std::shared_ptr<s_stream_request_state> state)
 	 * content as plain text -- a chat-control token's own literal text
 	 * (e.g. "<|im_start|>") must never appear in it. */
 	gen_req.hide_control_tokens = true;
-	/* Mega Phase E, PR E1, Section 5/9: blocks here (never rejects -- this
-	 * request was already admitted) until fewer than decode_gate's own
-	 * capacity requests are actually decoding -- the real bound on
-	 * concurrent llama_decode() load. Released automatically (RAII) the
-	 * moment this scope exits, right after generate() returns below. */
-	decode_concurrency_ticket_t	decode_ticket(&state->st->decode_gate);
-
+	
 	state->req_state.store(membrane_request_state_t::ACTIVE,
 		std::memory_order_relaxed);
 	membrane_session_generate(&state->local_session, gen_req, &gen_res);
+	state->adm.sched.reset();			/* v1.3: next queued request may run */
+	state->adm.reservation.reset();
 	/* Flush whatever partial UTF-8 tail never resolved -- better to emit
 	 * it than to silently drop real generated bytes (Section 21: only
 	 * reachable if generation stopped (limit/EOG/cancellation) exactly
@@ -1869,7 +2254,16 @@ static void	stream_worker_fn(std::shared_ptr<s_stream_request_state> state)
 	 * point of view (a real "data: [DONE]" DONE frame with finish_
 	 * reason "stop"), never the silent-close CANCELLED path a dead
 	 * peer gets. */
-	if (gen_res.cancelled && !wctx.stop_matched)
+	if (wctx.deadline_hit && !wctx.stop_matched)
+	{
+		terminal.type = MEMBRANE_STREAM_EVENT_ERROR;
+		terminal.error_code = "DEADLINE_EXCEEDED";
+		terminal.error_message = "the request's deadline passed during "
+			"generation; generation was stopped";
+		state->req_state.store(membrane_request_state_t::FAILED,
+			std::memory_order_relaxed);
+	}
+	else if (gen_res.cancelled && !wctx.stop_matched)
 	{
 		terminal.type = MEMBRANE_STREAM_EVENT_CANCELLED;
 		state->req_state.store(membrane_request_state_t::CANCELLED,
@@ -2079,6 +2473,250 @@ static void	stream_release(std::shared_ptr<s_stream_request_state> state,
 	decode_slot_exit(state->slot);
 }
 
+/*
+ * v1.3 (Milestones O and P): one admission step shared by the streaming
+ * and non-streaming paths, run after the model is resident and before
+ * any decoding. Order: a decode slot from the priority scheduler, then
+ * the request's memory reservation. If the reservation does not fit yet
+ * (other requests hold the budget), the slot is given back and the
+ * request waits for headroom, bounded by its deadline (or
+ * MEMBRANE_BUDGET_WAIT_MS). On refusal the HTTP error is sent here and
+ * false is returned; a client that went away gets nothing.
+ */
+/* v1.3 (Milestone R4): cooperative GPU policy. Background work (priority
+ * below 50) waits while the NVIDIA driver reports less free VRAM than the
+ * budget's defer_background_below_free_vram. Read through NVML at most
+ * once a second. No NVML (no NVIDIA GPU or driver): the rule is inactive
+ * and says so in `membrane workloads`; it is never guessed. */
+static bool	nvml_free_cached(uint64_t *free_b, uint64_t *total_b)
+{
+	static std::mutex	mtx;
+	static int64_t		at = -100000;
+	static int			ok = 0;
+	static uint64_t		f = 0;
+	static uint64_t		t = 0;
+	std::lock_guard<std::mutex>	g(mtx);
+
+	if (steady_ms() - at >= 1000)
+	{
+		at = steady_ms();
+		ok = membrane_gpu_nvml_min_free(&f, &t);
+	}
+	*free_b = f;
+	*total_b = t;
+	return (ok != 0);
+}
+
+static bool	gpu_busy_for(const std::string &profile, std::string *why)
+{
+	s_workload_policy			pol = current_workload_policy();
+	const s_membrane_profile	*p = membrane_find_profile(pol.cfg, profile);
+	uint64_t					thr
+			= pol.budget.defer_background_below_free_vram_bytes;
+	uint64_t					f = 0;
+	uint64_t					t = 0;
+
+	if (!pol.ok || thr == 0 || p == NULL || p->priority >= 50
+		|| !nvml_free_cached(&f, &t) || f >= thr)
+		return (false);
+	*why = "GPU busy: " + membrane_format_size(f) + " free < "
+		+ membrane_format_size(thr) + " (NVIDIA driver, system-wide); "
+		"background work waits";
+	return (true);
+}
+
+static bool	admit_workload(s_membrane_server_model_state *st,
+				const httplib::Request &req, httplib::Response &res,
+				const s_membrane_identity &ident, int64_t deadline_abs,
+				const s_membrane_estimate &est, s_workload_admission *out)
+{
+	const int64_t				t0 = steady_ms();
+	const int64_t				wait_end = deadline_abs > 0 ? deadline_abs
+			: t0 + MEMBRANE_BUDGET_WAIT_MS;
+	s_membrane_budget_decision	d;
+	bool						gpu_deferred = false;
+	auto						refuse = [&](int status, const char *code,
+			const char *outcome, const std::string &why)
+	{
+		log_decision({{"profile", ident.profile}, {"outcome", outcome},
+			{"reason", why}, {"waited_ms", steady_ms() - t0}});
+		if (status > 0)
+			send_json_error(res, status, code, why);
+		return (false);
+	};
+
+	for (;;)
+	{
+		membrane_sched_result_t	r = st->scheduler.acquire(ident.profile,
+				deadline_abs, [&req]() { return (req.is_connection_closed()); });
+
+		if (r == membrane_sched_result_t::QUEUE_FULL)
+		{
+			res.set_header("Retry-After", "1");
+			return (refuse(429, "WORKLOAD_QUEUE_FULL", "rejected_unavailable",
+				"the queue for workload profile '" + ident.profile
+				+ "' is full -- retry shortly"));
+		}
+		if (r == membrane_sched_result_t::DEADLINE)
+			return (refuse(503, "DEADLINE_EXCEEDED", "rejected_deadline",
+				"the request's deadline passed while it was queued"));
+		if (r == membrane_sched_result_t::SHUTDOWN)
+			return (refuse(503, "SERVER_SHUTTING_DOWN", "rejected_unavailable",
+				"the server is shutting down"));
+		if (r == membrane_sched_result_t::CANCELLED)
+			return (refuse(0, "", "cancelled", "client disconnected while "
+				"queued"));
+		out->sched.bind(&st->scheduler, ident.profile);
+
+		std::string	id;
+		std::string	gpu_why;
+
+		if (gpu_busy_for(ident.profile, &gpu_why))
+		{
+			out->sched.reset();
+			if (!gpu_deferred)
+				log_decision({{"profile", ident.profile},
+					{"outcome", "deferred"}, {"reason", gpu_why},
+					{"waited_ms", steady_ms() - t0}});
+			gpu_deferred = true;
+			if (steady_ms() >= wait_end)
+				return (refuse(503, "DEADLINE_EXCEEDED", "rejected_deadline",
+					"waited " + std::to_string(steady_ms() - t0) + " ms: "
+					+ gpu_why));
+			if (req.is_connection_closed())
+				return (refuse(0, "", "cancelled", "client disconnected while "
+					"deferred"));
+			std::this_thread::sleep_for(std::chrono::milliseconds(250));
+			continue ;
+		}
+
+		d = server_ledger().try_reserve_request(ident.profile, est, &id);
+		if (d.outcome == membrane_admission_t::ADMITTED)
+		{
+			out->reservation.bind(&server_ledger(), id);
+			break ;
+		}
+		out->sched.reset();
+		if (d.outcome != membrane_admission_t::QUEUED)
+			return (refuse(503, "RESOURCE_BUDGET_EXCEEDED", "rejected_budget",
+				"this request does not fit the resource budget: " + d.reason
+				+ " (see `membrane budget status`)"));
+		if (steady_ms() >= wait_end)
+			return (refuse(503, "DEADLINE_EXCEEDED", "rejected_deadline",
+				"waited " + std::to_string(steady_ms() - t0) + " ms for budget "
+				"headroom: " + d.reason));
+		if (req.is_connection_closed())
+			return (refuse(0, "", "cancelled", "client disconnected while "
+				"waiting for budget headroom"));
+		std::this_thread::sleep_for(std::chrono::milliseconds(50));
+	}
+	out->explain = {{"profile", ident.profile}, {"identity", ident.reason},
+		{"outcome", "admitted"}, {"queued_ms", steady_ms() - t0},
+		{"budget", d.to_json()},
+		{"estimate", {{"host_bytes", est.host_bytes},
+			{"device_bytes", est.device_bytes},
+			{"provenance", est.known ? est.provenance : "unknown"}}}};
+	log_decision({{"profile", ident.profile}, {"outcome", "admitted"},
+		{"reason", d.reason}, {"waited_ms", steady_ms() - t0}});
+	return (true);
+}
+
+static std::string	bearer_token(const httplib::Request &req)
+{
+	std::string	a = req.get_header_value("Authorization");
+	std::string	head = a.substr(0, 7);
+
+	for (char &c : head)
+		c = (char)std::tolower((unsigned char)c);
+	if (a.size() <= 7 || head != "bearer ")
+		return ("");
+	return (a.substr(7));
+}
+
+static void	handle_workloads(s_membrane_server_model_state *st,
+				httplib::Response &res)
+{
+	s_workload_policy	pol = current_workload_policy();
+	json				profiles = json::array();
+	json				clients = json::array();
+	json				reservations = json::array();
+	json				decisions = json::array();
+	uint64_t			h = 0;
+	uint64_t			d = 0;
+
+	for (const auto &p : pol.cfg.profiles)
+		profiles.push_back({{"name", p.name}, {"priority", p.priority},
+			{"max_concurrency", p.max_concurrency},
+			{"queue_limit", p.queue_limit},
+			{"max_tokens_cap", p.max_tokens_cap},
+			{"default_deadline_ms", p.default_deadline_ms},
+			{"models", p.models}, {"max_fallbacks", p.max_fallbacks},
+			{"require_structured_output", p.require_structured_output},
+			{"builtin", p.builtin}, {"description", p.description}});
+	for (const auto &c : pol.cfg.clients)
+		clients.push_back({{"name", c.name}, {"profile", c.profile}});
+	for (const auto &r : server_ledger().snapshot())
+		reservations.push_back({{"kind", r.kind}, {"owner", r.owner},
+			{"host_bytes", r.host_bytes}, {"device_bytes", r.device_bytes},
+			{"provenance", r.provenance}});
+	server_ledger().totals(&h, &d);
+	{
+		std::lock_guard<std::mutex>	g(g_decisions_mtx);
+
+		for (const auto &x : g_decisions)
+			decisions.push_back(x);
+	}
+	json	j = {{"config_ok", pol.ok},
+		{"config_error", pol.ok ? json(nullptr) : json(pol.error)},
+		{"budget_configured", pol.budget_present
+			&& (pol.budget.max_host_ram_bytes || pol.budget.max_device_memory_bytes
+				|| pol.budget.max_concurrent_requests
+				|| pol.budget.context_limit)},
+		{"budget", membrane_budget_to_json(pol.budget)},
+		{"reserved", {{"host_bytes", h}, {"device_bytes", d}}},
+		{"reservations", reservations},
+		{"scheduler", st->scheduler.snapshot()},
+		{"default_profile", pol.cfg.default_profile},
+		{"profiles", profiles}, {"clients", clients},
+		{"recent_decisions", decisions}};
+
+	{
+		uint64_t	f = 0;
+		uint64_t	t = 0;
+		uint64_t	thr = pol.budget.defer_background_below_free_vram_bytes;
+		bool		have = thr > 0 && nvml_free_cached(&f, &t);
+
+		j["gpu_policy"] = {{"defer_background_below_free_vram_bytes",
+			thr ? json(thr) : json(nullptr)},
+			{"active", have}, {"source", have ? json("NVIDIA driver (NVML), "
+				"system-wide") : json(nullptr)},
+			{"free_vram_bytes", have ? json(f) : json(nullptr)},
+			{"deferring_background", have && f < thr},
+			{"note", thr == 0 ? "off" : have ? "measured" : "inactive: no "
+				"NVIDIA driver to read free VRAM from"}};
+	}
+	res.set_content(j.dump(), "application/json");
+}
+
+
+/* v1.3 (Milestone R3): true (and the 400 sent) when the caller's profile
+ * requires a json_object/json_schema response_format and the request has
+ * none. Shared by the routed and the direct path. */
+static bool	reject_missing_output_contract(const s_membrane_profile *prof,
+				const std::string &profile_name, const json &body,
+				httplib::Response &res)
+{
+	if (prof == NULL || !prof->require_structured_output)
+		return (false);
+	if (body.contains("response_format") && body["response_format"].is_object()
+		&& body["response_format"].value("type", std::string("text")) != "text")
+		return (false);
+	send_json_error(res, 400, "OUTPUT_CONTRACT_REQUIRED", "workload profile '"
+		+ profile_name + "' requires a response_format of type json_object or "
+		"json_schema");
+	return (true);
+}
+
 static void	handle_chat_completions(s_membrane_server_model_state *st,
 				const httplib::Request &req, httplib::Response &res)
 {
@@ -2135,6 +2773,69 @@ static void	handle_chat_completions(s_membrane_server_model_state *st,
 			"model) and a non-empty \"messages\" array");
 		return ;
 	}
+	/* v1.3 (Milestone P): who is calling and under which profile --
+	 * decided before any model is loaded. */
+	s_workload_policy	pol = current_workload_policy();
+	s_membrane_identity	ident;
+	int64_t				deadline_abs = 0;
+
+	if (!pol.ok)
+	{
+		send_json_error(res, 503, "WORKLOAD_CONFIG_INVALID", "the budget or "
+			"workload profile configuration is invalid; fix it with `membrane "
+			"budget` / `membrane profile`: " + pol.error);
+		return ;
+	}
+	{
+		std::string	ident_err;
+
+		if (!membrane_resolve_identity(pol.cfg, bearer_token(req),
+				req.get_header_value("X-Membrane-Profile"),
+				[](const std::string &k)
+				{ return (membrane_sha256_hex(k.data(), k.size())); },
+				&ident, &ident_err))
+		{
+			if (ident_err.rfind("unknown", 0) == 0)
+				send_json_error(res, 400, "UNKNOWN_PROFILE", ident_err);
+			else
+				send_json_error(res, 403, "PROFILE_NOT_ALLOWED", ident_err);
+			return ;
+		}
+	}
+	const s_membrane_profile	*prof = membrane_find_profile(pol.cfg,
+			ident.profile);
+
+	/* v1.3 (Milestone R3): a profile may require every request to carry a
+	 * grammar-enforced output contract; never added silently. */
+	if (reject_missing_output_contract(prof, ident.profile, body, res))
+		return ;
+	{
+		std::string	dl = req.get_header_value("X-Membrane-Deadline-Ms");
+		long long	ms = prof != NULL ? prof->default_deadline_ms : 0;
+
+		if (!dl.empty())
+		{
+			char	*end = NULL;
+
+			ms = strtoll(dl.c_str(), &end, 10);
+			if (end == NULL || *end != '\0' || ms < 1 || ms > 3600000)
+			{
+				send_json_error(res, 400, "INVALID_REQUEST",
+					"X-Membrane-Deadline-Ms must be an integer from 1 to "
+					"3600000 (milliseconds from now)");
+				return ;
+			}
+		}
+		if (ms > 0)
+			deadline_abs = steady_ms() + ms;
+	}
+	server_ledger().set_budget(pol.budget);
+	st->scheduler.set_profiles(pol.cfg.profiles);
+	st->scheduler.set_capacity(pol.budget.max_concurrent_requests > 0
+		? std::min(pol.budget.max_concurrent_requests,
+			membrane_max_concurrent_decode())
+		: membrane_max_concurrent_decode());
+	res.set_header("X-Membrane-Profile", ident.profile);
 	bool	want_stream = body.contains("stream") && body["stream"].is_boolean()
 			&& body["stream"].get<bool>() == true;
 	/* Real OpenAI convention (Section 19 of the Mega Phase B task,
@@ -2380,6 +3081,20 @@ static void	handle_chat_completions(s_membrane_server_model_state *st,
 		max_tokens = body["max_completion_tokens"];
 	if (max_tokens < 1)
 		max_tokens = 1;
+	/* v1.3: a profile cap is never applied silently to an explicit value. */
+	if (prof != NULL && prof->max_tokens_cap > 0
+		&& max_tokens > prof->max_tokens_cap)
+	{
+		if (body.contains("max_tokens") || body.contains("max_completion_tokens"))
+		{
+			send_json_error(res, 400, "MAX_TOKENS_EXCEEDS_PROFILE",
+				"max_tokens " + std::to_string(max_tokens) + " is above the '"
+				+ ident.profile + "' profile's cap of "
+				+ std::to_string(prof->max_tokens_cap));
+			return ;
+		}
+		max_tokens = prof->max_tokens_cap;
+	}
 
 	/* Mega Phase E, PR E2: the chat-template cache check now peeks
 	 * residency_mtx + (briefly) the candidate slot's own mtx, mirroring
@@ -2428,6 +3143,7 @@ static void	handle_chat_completions(s_membrane_server_model_state *st,
 			"chat template could not be applied to these messages");
 		return ;
 	}
+
 	std::string						err_code;
 	std::string						err_message;
 	int								err_status = 500;
@@ -2443,6 +3159,9 @@ static void	handle_chat_completions(s_membrane_server_model_state *st,
 	}
 	slot->cached_chat_template = tmpl;
 
+	const s_membrane_estimate	req_est = request_kv_estimate(slot->session,
+			slot->calib_key,
+			prompt_text.size(), max_tokens, entry->model_max_context);
 	char	id_buf[64];
 
 	snprintf(id_buf, sizeof(id_buf), "chatcmpl-%llx",
@@ -2505,6 +3224,13 @@ static void	handle_chat_completions(s_membrane_server_model_state *st,
 									 * (already-loaded) model, or a
 									 * DIFFERENT already-resident one in
 									 * another slot entirely (PR E2). */
+		state->deadline_ms = deadline_abs;
+		if (!admit_workload(st, req, res, ident, deadline_abs, req_est,
+				&state->adm))
+		{
+			decode_slot_exit(slot);
+			return ;
+		}
 		state->worker = std::thread(stream_worker_fn, state);
 		res.set_header("Cache-Control", "no-cache");
 		res.set_chunked_content_provider("text/event-stream",
@@ -2569,30 +3295,33 @@ static void	handle_chat_completions(s_membrane_server_model_state *st,
 	 * QUEUED->ACTIVE->{DONE,CANCELLED,ERROR}. */
 	membrane_request_state_t	req_state = membrane_request_state_t::QUEUED;
 
-	{
-		/* Mega Phase E, PR E1, Section 5/9: bounded, blocking -- see the
-		 * streaming branch's own decode_concurrency_ticket_t comment.
-		 * Scoped so the decode ticket is released the moment generate()
-		 * returns, before decode_slot_exit()'s own (separate) resident-
-		 * slot mtx acquisition below -- no functional requirement either
-		 * order would break, just avoids holding it any longer than
-		 * needed. */
-		decode_concurrency_ticket_t	decode_ticket(&st->decode_gate);
+	s_workload_admission	adm;
 
-		/* A client that disconnected while this request waited for a
-		 * decode slot is not served at all: no prompt decode, no
-		 * generation. Checked after admission so accounting is unchanged
-		 * (the ticket and the resident-slot counter are released on the
-		 * normal path below). */
-		if (req.is_connection_closed())
-			nonstream_stop_ctx.disconnected = true;
-		else
-		{
-			req_state = membrane_request_state_t::ACTIVE;
-			membrane_session_generate(&local_session, gen_req, &gen_res);
-		}
+	nonstream_stop_ctx.deadline_ms = deadline_abs;
+	if (!admit_workload(st, req, res, ident, deadline_abs, req_est, &adm))
+	{
+		decode_slot_exit(slot);
+		return ;
 	}
+	/* A client that disconnected while this request waited for a decode
+	 * slot is not served at all: no prompt decode, no generation. */
+	if (req.is_connection_closed())
+		nonstream_stop_ctx.disconnected = true;
+	else
+	{
+		req_state = membrane_request_state_t::ACTIVE;
+		membrane_session_generate(&local_session, gen_req, &gen_res);
+	}
+	adm.sched.reset();			/* v1.3: next queued request may run */
+	adm.reservation.reset();
 	decode_slot_exit(slot);
+	if (nonstream_stop_ctx.deadline_hit && !nonstream_stop_ctx.matched
+		&& !nonstream_stop_ctx.disconnected)
+	{
+		send_json_error(res, 503, "DEADLINE_EXCEEDED", "the request's "
+			"deadline passed during generation; generation was stopped");
+		return ;
+	}
 	if (nonstream_stop_ctx.disconnected)
 	{
 		/* Nobody is left to read a response: not an error, and not a
@@ -2692,6 +3421,7 @@ static void	handle_chat_completions(s_membrane_server_model_state *st,
 		{"kv_placement", local_session.gs.kv_placement_resolved
 			? "placed" : "default"},
 		{"sampling", sampling_report},
+		{"admission", adm.explain},
 	};
 	if (structured.kind != MEMBRANE_STRUCTURED_NONE)
 		response["membrane"]["structured_output"] = structured_report;
@@ -2747,6 +3477,252 @@ static void	membrane_server_log_callback(enum ggml_log_level level,
 	(void)user_data;
 	if (level == GGML_LOG_LEVEL_ERROR)
 		fputs(text, stderr);
+}
+
+/* ---------------- v1.3 (Milestone R): routing and fallback ----------------
+ *
+ * Engages only for "model": "auto". The caller's profile lists candidate
+ * models in preference order; the first eligible one is used
+ * (membrane_route_select). If the profile allows fallback (max_fallbacks,
+ * non-streaming only), a failure that is specific to the chosen model --
+ * it could not be loaded, did not fit, had no usable chat template or
+ * context, or produced structurally invalid output -- moves on to the next
+ * eligible candidate, within the same deadline. Never a cloud model, never
+ * a download, never more than 1 + max_fallbacks attempts. Each attempt runs
+ * through the normal handler, so every admission, budget and safety rule
+ * applies unchanged. */
+static bool	model_is_resident(s_membrane_server_model_state *st,
+				const std::string &name)
+{
+	s_model_slot	*hit = NULL;
+
+	{
+		std::lock_guard<std::mutex>	rlock(st->residency_mtx);
+
+		for (auto &s : st->slots)
+			if (s.claimed_name == name)
+			{
+				hit = &s;
+				break ;
+			}
+	}
+	if (hit == NULL)
+		return (false);
+	std::lock_guard<std::mutex>	slock(hit->mtx);
+
+	return (hit->model_loaded && hit->loaded_name == name);
+}
+
+static bool	fallback_eligible(const std::string &code)
+{
+	static const char	*codes[] = {"MODEL_LOAD_FAILED",
+		"RESOURCE_BUDGET_EXCEEDED", "NO_FEASIBLE_CONTEXT",
+		"CTX_TOO_SMALL_FOR_PROMPT", "MODEL_NOT_FOUND",
+		"CHAT_TEMPLATE_UNAVAILABLE", "CHAT_TEMPLATE_FAILED",
+		"RESIDENCY_EXHAUSTED", "STRUCTURED_OUTPUT_INVALID"};
+
+	for (const char *c : codes)
+		if (code == c)
+			return (true);
+	return (false);
+}
+
+static void	copy_response(const httplib::Response &from, httplib::Response &to,
+				const std::string &body)
+{
+	for (const auto &h : from.headers)
+		if (h.first != "Content-Type" && h.first != "Content-Length")
+			to.set_header(h.first, h.second);
+	/* A handler that succeeded leaves status unset (-1); httplib turns
+	 * that into 200 only after the outermost handler returns. */
+	to.status = from.status > 0 ? from.status : 200;
+	to.set_content(body, "application/json");
+}
+
+static void	handle_chat_routed(s_membrane_server_model_state *st,
+				const httplib::Request &req, httplib::Response &res)
+{
+	json	body = json::parse(req.body, nullptr, false);
+
+	if (body.is_discarded() || !body.is_object() || !body.contains("model")
+		|| !body["model"].is_string() || body["model"] != "auto")
+		return (handle_chat_completions(st, req, res));
+
+	s_workload_policy	pol = current_workload_policy();
+	s_membrane_identity	ident;
+	std::string			ierr;
+
+	/* Invalid config or identity: the normal handler reports it. */
+	if (!pol.ok || !membrane_resolve_identity(pol.cfg, bearer_token(req),
+			req.get_header_value("X-Membrane-Profile"),
+			[](const std::string &k)
+			{ return (membrane_sha256_hex(k.data(), k.size())); },
+			&ident, &ierr))
+		return (handle_chat_completions(st, req, res));
+	const s_membrane_profile	*prof = membrane_find_profile(pol.cfg,
+			ident.profile);
+
+	if (prof == NULL || prof->models.empty())
+	{
+		send_json_error(res, 400, "NO_MODEL_CANDIDATES", "\"model\": \"auto\" "
+			"needs a workload profile that lists candidate models; profile '"
+			+ ident.profile + "' lists none (membrane profile add NAME "
+			"--models a,b)");
+		return ;
+	}
+	/* A request error is reported before any routing outcome. */
+	if (reject_missing_output_contract(prof, ident.profile, body, res))
+		return ;
+	int64_t		total_ms = prof->default_deadline_ms;
+	std::string	dl = req.get_header_value("X-Membrane-Deadline-Ms");
+
+	if (!dl.empty())
+	{
+		char	*end = NULL;
+		long	v = strtol(dl.c_str(), &end, 10);
+
+		if (end == dl.c_str() || *end != '\0' || v < 1 || v > 3600000)
+			return (handle_chat_completions(st, req, res));
+		total_ms = v;
+	}
+	const bool		stream = body.value("stream", false) == true;
+	const int		max_attempts = 1 + (stream ? 0 : prof->max_fallbacks);
+	const int64_t	t0 = steady_ms();
+	int				max_tokens = body.value("max_tokens",
+			body.value("max_completion_tokens", 0));
+	membrane_registry_t	reg = refresh_and_snapshot_registry(st);
+	std::vector<s_membrane_route_candidate>	cands;
+
+	for (const auto &name : prof->models)
+	{
+		s_membrane_route_candidate			c;
+		const membrane_registry_entry_t	*e = membrane_registry_find(reg, name);
+		struct stat							sb;
+
+		c.name = name;
+		c.installed = e != NULL && stat(e->path.c_str(), &sb) == 0;
+		if (e != NULL)
+		{
+			c.max_context = e->model_max_context;
+			c.size_known = e->file_size_bytes > 0;
+			c.host_bytes = e->file_size_bytes;
+			c.device_bytes = pol.budget.max_device_memory_bytes > 0
+				? e->file_size_bytes : 0;
+		}
+		c.loaded = c.installed && model_is_resident(st, name);
+		cands.push_back(c);
+	}
+
+	json				attempts = json::array();
+	httplib::Response	last;
+	std::string			last_body;
+	json				last_choice;
+
+	for (int attempt = 0; attempt < max_attempts; attempt++)
+	{
+		uint64_t	hh = 0;
+		uint64_t	dd = 0;
+
+		server_ledger().totals(&hh, &dd);
+		s_membrane_route_choice	ch = membrane_route_select(cands,
+			max_tokens > 0 ? (uint64_t)max_tokens : 0, pol.budget,
+			budget_headroom(pol.budget.max_host_ram_bytes,
+				pol.budget.reserved_host_ram_bytes, hh),
+			budget_headroom(pol.budget.max_device_memory_bytes,
+				pol.budget.reserved_device_memory_bytes, dd));
+
+		last_choice = ch.candidates;
+		if (ch.index < 0)
+			break ;
+		const std::string	chosen = cands[(size_t)ch.index].name;
+		httplib::Request	rq = req;
+		json				b2 = body;
+
+		b2["model"] = chosen;
+		rq.body = b2.dump();
+		if (total_ms > 0)
+		{
+			int64_t	left = total_ms - (steady_ms() - t0);
+
+			if (left < 1)
+			{
+				send_json_error(res, 503, "DEADLINE_EXCEEDED", "the request's "
+					"deadline passed while trying fallback models");
+				return ;
+			}
+			rq.headers.erase("X-Membrane-Deadline-Ms");
+			rq.headers.emplace("X-Membrane-Deadline-Ms", std::to_string(left));
+		}
+		if (stream)
+		{
+			/* Streaming: the first eligible candidate only (bytes may
+			 * already be on the wire when a failure happens). */
+			res.set_header("X-Membrane-Model", chosen);
+			return (handle_chat_completions(st, rq, res));
+		}
+		httplib::Response	r2;
+
+		handle_chat_completions(st, rq, r2);
+		if (r2.status <= 0)
+			r2.status = 200;
+		json	out = json::parse(r2.body, nullptr, false);
+		std::string	code;
+
+		if (!out.is_discarded() && out.contains("error")
+			&& out["error"].is_object())
+			code = out["error"].value("code", std::string());
+		attempts.push_back({{"model", chosen}, {"status", r2.status},
+			{"error_code", code.empty() ? json(nullptr) : json(code)}});
+		if (r2.status == 200 || !fallback_eligible(code)
+			|| req.is_connection_closed())
+		{
+			if (!out.is_discarded() && out.is_object())
+			{
+				json	routing = {{"requested", "auto"},
+					{"profile", ident.profile}, {"selected", chosen},
+					{"candidates", ch.candidates}, {"attempts", attempts},
+					{"fallback", attempt > 0}};
+
+				if (r2.status == 200)
+					out["membrane"]["routing"] = routing;
+				else
+					out["error"]["routing"] = routing;
+			}
+			res.set_header("X-Membrane-Model", chosen);
+			copy_response(r2, res, out.is_discarded() ? r2.body : out.dump());
+			log_decision({{"profile", ident.profile},
+				{"outcome", r2.status == 200 ? "routed" : "route_failed"},
+				{"reason", "model '" + chosen + "'" + (attempt > 0
+					? " after " + std::to_string(attempt) + " fallback(s)"
+					: "")}, {"waited_ms", steady_ms() - t0}});
+			return ;
+		}
+		cands[(size_t)ch.index].excluded = true;
+		cands[(size_t)ch.index].excluded_reason = "failed in this request: "
+			+ code;
+		last = r2;
+		last_body = out.is_discarded() ? r2.body : out.dump();
+	}
+	if (!attempts.empty())
+	{
+		/* Fallback budget used up: return the last failure, explained. */
+		json	out = json::parse(last_body, nullptr, false);
+
+		if (!out.is_discarded() && out.is_object() && out.contains("error"))
+			out["error"]["routing"] = {{"requested", "auto"},
+				{"profile", ident.profile}, {"candidates", last_choice},
+				{"attempts", attempts}, {"fallback_exhausted", true}};
+		copy_response(last, res, out.is_discarded() ? last_body : out.dump());
+		return ;
+	}
+	json	err = {{"error", {{"code", "NO_ELIGIBLE_MODEL"}, {"message",
+		"none of profile '" + ident.profile + "''s candidate models can "
+		"serve this request right now; see error.routing.candidates"},
+		{"routing", {{"requested", "auto"}, {"profile", ident.profile},
+			{"candidates", last_choice}}}}}};
+
+	res.status = 503;
+	res.set_content(err.dump(), "application/json");
 }
 
 int	membrane_server_run(const membrane_server_options_t &opts)
@@ -2879,7 +3855,7 @@ int	membrane_server_run(const membrane_server_options_t &opts)
 		{ handle_status(&state, bind, port, rq, rs); });
 	svr.Post("/v1/chat/completions", [&](const httplib::Request &rq,
 			httplib::Response &rs)
-		{ handle_chat_completions(&state, rq, rs); });
+		{ handle_chat_routed(&state, rq, rs); });
 	svr.Post("/membrane/v1/models/activate", [&](const httplib::Request &rq,
 			httplib::Response &rs)
 		{ handle_activate_model(&state, rq, rs); });
@@ -2900,6 +3876,8 @@ int	membrane_server_run(const membrane_server_options_t &opts)
 	svr.Get("/membrane/v1/adaptive", [&](const httplib::Request &,
 			httplib::Response &rs)
 		{ rs.set_content(adaptive.status_json().dump(), "application/json"); });
+	svr.Get("/membrane/v1/workloads", [&](const httplib::Request &,
+			httplib::Response &rs) { handle_workloads(&state, rs); });
 	svr.Get("/membrane/v1/capabilities", [&](const httplib::Request &rq,
 			httplib::Response &rs) { handle_capabilities(&state, rq, rs); });
 
@@ -2943,6 +3921,7 @@ int	membrane_server_run(const membrane_server_options_t &opts)
 
 		nanosleep(&ts, NULL);
 	}
+	state.scheduler.shutdown();	/* v1.3: queued requests get 503 */
 	adaptive.stop();		/* before the listener and the models go away: the
 							 * controller talks to this very server */
 	svr.stop();

@@ -47,7 +47,20 @@ tested, so none is offered.
 | macOS | Metal | CI | Real generation (`--gpu-layers auto`) on GitHub's macOS runner; the device is `Apple Paravirtual device`, so this proves function, not performance, and is not bare-metal GPU validation. |
 | Windows | CPU | CI | Real model download, generation, server, API and Task Scheduler lifecycle from the extracted ZIP. |
 | Windows | CUDA | **not validated** | No Windows NVIDIA hardware available. Not shipped, not claimed. |
-| Windows | Vulkan | **not validated** | Same. Not shipped, not claimed. |
+| Windows | Vulkan | **not validated** for release; **not shipped** | One short run only: a Windows Vulkan build ran Qwen2.5-1.5B with every layer on an RTX 5060 Laptop GPU (2026-12 audit; NVML-confirmed VRAM use, clean shutdown). One NVIDIA laptop is not enough to ship or claim Windows GPU support; AMD and Intel GPUs on Windows were not tried. |
+
+## Workload engine (v1.3) evidence
+
+| Feature | Evidence | Scope |
+|---|---|---|
+| Resource budgets, reservation ledger, admission (`admitted`/`queued`/`rejected_*`) | unit tests (`test_workload_engine`), server tests in CI, **real CPU run** (Qwen2.5-1.5B: second request queued until the first released its reservation) | budgets limit MEMBRANE's own estimates; not OS limits |
+| Priority scheduling with aging, per-profile queues, deadlines | unit tests with fake clocks, server tests, **real CPU run** (same priority: first in, first out; a later default-priority request overtook a queued background one) | never preempts a running request |
+| Client keys and profile selection | server tests in CI, real CPU run | loopback only; selects a profile, does not lock the server |
+| Calibration | **real CPU run**, one Windows laptop: held-out memory error 44% (theoretical) vs 11% (calibrated), no underestimation | opt-in; stale on hardware/model/backend change |
+| Grammar-enforced JSON output, sampling | unit tests, grammar compilation tests, **real CPU runs** | format, not meaning |
+| `"model": "auto"` routing, bounded fallback | unit tests, server tests in CI, **real CPU run** (a truncated GGUF fell back to the working model) | candidates are the user's list |
+| Background deferral on low GPU free VRAM | **real read** of NVML free memory on an RTX 5060 laptop; deferral and release observed | NVIDIA driver only; no game-performance evidence |
+| Disconnect cancellation and reservation release | **real CPU run**: generating to idle 0.08 s after disconnect, reservations back to the model only | prompt prefill is not interruptible |
 
 ## Known platform limits
 
@@ -58,8 +71,11 @@ tested, so none is offered.
   none is faked now. See [install.md](install.md).
 - There is one real-hardware environment for Linux; macOS and Windows are
   validated on hosted CI only.
-- Only Linux has a real-hardware GPU result. Do not read "validated" on macOS
-  or Windows as a GPU-performance statement.
+- Only Linux has a shipped, real-hardware GPU result. The Windows Vulkan run on
+  one RTX 5060 laptop is not a shipped package. Do not read "validated" on
+  macOS or Windows as a GPU-performance statement.
+- Packages need a CPU with AVX2, FMA and F16C (x86_64). On an older CPU,
+  `membrane` stops with a clear message instead of crashing.
 
 ## Package policy
 

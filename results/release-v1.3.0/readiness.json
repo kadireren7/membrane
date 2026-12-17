@@ -1,0 +1,122 @@
+{
+  "schema_version": 1,
+  "version": "1.3.0",
+  "label": "REAL",
+  "summary": "Minor release: workload engine (budgets, reservations, profiles, scheduler, calibration, routing) and inference completion (grammar-enforced JSON, sampling, NVML free VRAM, AVX2 check). Evidence below is labeled per item; real runs are bounded single runs on one Windows laptop (CPU), not benchmarks.",
+  "semver_rationale": "Additive: no API route, --json field or config key removed or renamed; new files (budget.json, workloads.json, calibration) are optional and absent by default. Behavior change: temperature > 0 now samples (v1.2 ignored it); documented in docs/release-v1.3.0.md. Not a major version: v1.x clients keep working unchanged.",
+  "features": [
+    {
+      "id": "N1",
+      "name": "grammar-enforced response_format (json_object, JSON Schema subset)",
+      "label": "REAL",
+      "evidence": "test_structured_output + grammar compilation in CI; real Qwen2.5-1.5B CPU runs (concurrent grammars, truncation, cancellation)"
+    },
+    {
+      "id": "N2",
+      "name": "sampling (temperature/top_p/top_k/seed)",
+      "label": "REAL",
+      "evidence": "test_decode_loop sampler chain; real seeded repeat on CPU"
+    },
+    {
+      "id": "N3",
+      "name": "NVML free VRAM (NVIDIA)",
+      "label": "REAL",
+      "evidence": "NVML read on an RTX 5060 Laptop GPU (Windows); Windows Vulkan package NOT shipped",
+      "state": "PARTIAL"
+    },
+    {
+      "id": "N4",
+      "name": "AVX2/FMA/F16C startup check",
+      "label": "SOURCE_ANALYSIS",
+      "evidence": "compiled into every x86-64 build; not exercised on a CPU without AVX2"
+    },
+    {
+      "id": "O",
+      "name": "resource budgets, reservation ledger, admission",
+      "label": "REAL",
+      "evidence": "test_workload_engine (also under TSan), test_server; real budget reject/queue runs"
+    },
+    {
+      "id": "P",
+      "name": "profiles, client keys, priority scheduler with aging, deadlines, membrane workloads",
+      "label": "REAL",
+      "evidence": "unit tests with fake clocks; real priority run (results/workload-engine/scenarios-2026-12-17.json)"
+    },
+    {
+      "id": "Q",
+      "name": "opt-in calibration",
+      "label": "REAL",
+      "evidence": "results/workload-engine/calibration-qwen2.5-1.5b-q4km-cpu.json; held-out error 44% -> 11%, no underestimation"
+    },
+    {
+      "id": "R",
+      "name": "routing, bounded fallback, output contracts, GPU-aware background deferral",
+      "label": "REAL",
+      "evidence": "test_workload_engine, test_server; real fallback from a truncated GGUF; real NVML deferral"
+    },
+    {
+      "id": "S10",
+      "name": "unified release verifier scripts/verify-release.py",
+      "label": "VALIDATED_CI",
+      "evidence": "release-check CI job; passes against v1.2.1 and v1.3.0 states"
+    }
+  ],
+  "package_matrix": {
+    "official_linux_amd64_deb": {
+      "state": "VALIDATED_CI",
+      "note": "membrane_1.3.0_amd64.deb + membrane-cpu from the release-candidate-smoke CI job of the release commit"
+    },
+    "windows_package": {
+      "state": "VALIDATED_CI",
+      "artifact": "membrane_1.3.0_windows_x86_64.zip",
+      "signed": false,
+      "note": "windows-support-smoke CI job; CPU only"
+    },
+    "windows_vulkan_package": {
+      "state": "NOT_SHIPPED",
+      "note": "one short real run on one RTX 5060 laptop (2026-12 audit); user decision to not ship"
+    },
+    "macos_package": {
+      "state": "VALIDATED_CI",
+      "artifact": "membrane_1.3.0_macos_arm64.tar.gz",
+      "signed": false,
+      "notarized": false,
+      "note": "macos-metal-smoke CI job (macos-15), virtualized Metal device"
+    },
+    "real_upgrade_test": {
+      "label": "REAL",
+      "result": "On the Windows 11 laptop, 15 read-only commands of the v1.3 build (--version, status, doctor, models, models recommend, plan, observe, advise, apply without --yes, budget status, profile list, workloads, calibrate status, adaptive status, model list) left the existing v1.2 models.json, config/server.json and the model GGUF byte-IDENTICAL (SHA-256). apply exited 4 and workloads exited 1 because no server was running, each with an explanatory message. Run with the local CI-equivalent build (version string 1.2.1 at the time), not the final 1.3.0 package."
+    }
+  },
+  "translation_bridge": {
+    "state": "PARTIAL",
+    "note": "membrane-translate-bridge 0.2.0 uses grammar-enforced JSON when detected and the translation profile; 8/8 valid on a fixed sample with Qwen2.5-1.5B; translate.js maintainer validation pending; not an official translate.js integration"
+  },
+  "security": {
+    "state": "SOURCE_ANALYSIS",
+    "checks": [
+      "no CORS header (release-check)",
+      "Host and cross-site POST guards from v1.2.1 unchanged and still covered by test_server",
+      "X-Membrane-Profile can only lower priority (unit + server tests)",
+      "client keys stored as SHA-256, compared in constant time, never logged",
+      "schema size/depth/node/grammar limits (test_structured_output)",
+      "bounded queues, deadlines and reservation release on every exit path (test_workload_engine, test_server)",
+      "routing only over the profile's local registered models; no download, no cloud"
+    ]
+  },
+  "known_limitations": [
+    "macOS and Windows archives are unsigned and not notarized",
+    "macOS and Windows packages are hosted-CI validated; the Windows CPU build was also run on one real laptop",
+    "Windows GPU (Vulkan) is not shipped: one short real run on one RTX 5060 laptop",
+    "budgets are admission limits on MEMBRANE's own estimates, not operating-system limits; compute buffers are not in the per-request estimate",
+    "running requests are never preempted; prompt prefill cannot be cancelled",
+    "calibration measures RAM only, on one machine per profile; >4096 context is extrapolated",
+    "GPU-aware background deferral needs an NVIDIA driver (NVML); no game-performance evidence",
+    "routing fallback is format-level; a fluent wrong answer is not detected; failures are not remembered across requests",
+    "Ollama and vLLM were tested against mock servers, not live daemons",
+    "adaptive pressure behavior is validated by a synthetic timeline; budget pressure is not an adaptive input",
+    "no multi-GPU execution or distributed orchestration",
+    "x86-64 packages require AVX2/FMA/F16C",
+    "real runs: one Windows laptop, CPU, one 1.5B model; not benchmarks"
+  ]
+}

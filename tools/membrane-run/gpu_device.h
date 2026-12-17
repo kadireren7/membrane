@@ -62,6 +62,12 @@ typedef struct s_membrane_gpu_device_info
  * into this build, without enumerating devices at all. */
 int		membrane_gpu_backend_available(void);
 
+/* v1.3 (Milestone R4): the NVIDIA driver's system-wide free memory of the
+ * fullest NVIDIA GPU (NVML, loaded from the system location only). 1 and
+ * the figures if available, 0 otherwise (no NVIDIA GPU or driver). Works
+ * in CPU-only builds too: it reads the driver, not the backend. */
+int		membrane_gpu_nvml_min_free(uint64_t *free_bytes, uint64_t *total_bytes);
+
 /* Enumerates every registered ggml backend device, CPU included.
  * Returns the number written into out (capped at max_out, which
  * should be >= MEMBRANE_GPU_MAX_DEVICES). */

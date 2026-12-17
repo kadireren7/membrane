@@ -1,0 +1,386 @@
+{
+  "schema_version": 1,
+  "label": "REAL",
+  "environment": "Windows 11 laptop (Ryzen 7 260, 15.3 GB RAM), CPU build of the v1.3 branch (llvm-mingw), Qwen2.5-1.5B-Instruct Q4_K_M, MEMBRANE_MAX_CONCURRENT_DECODE=1 for B/E; 2026-12-17",
+  "note": "Bounded single runs on one machine; not a benchmark. Prompts are fixed test strings.",
+  "B_priority": {
+    "unprioritized": {
+      "label": "all background (same priority): FIFO expected",
+      "completion_order": [
+        "blocker",
+        "bg1",
+        "bg2",
+        "late"
+      ],
+      "requests": {
+        "blocker": {
+          "status": 200,
+          "profile": "background",
+          "queued_ms": 0,
+          "finished_s": 0.0
+        },
+        "bg1": {
+          "status": 200,
+          "profile": "background",
+          "queued_ms": 0,
+          "finished_s": 1.74
+        },
+        "bg2": {
+          "status": 200,
+          "profile": "background",
+          "queued_ms": 1585,
+          "finished_s": 3.45
+        },
+        "late": {
+          "status": 200,
+          "profile": "background",
+          "queued_ms": 3150,
+          "finished_s": 4.04
+        }
+      }
+    },
+    "prioritized": {
+      "label": "interactive-ish default request sent last: should overtake",
+      "completion_order": [
+        "blocker",
+        "bg1",
+        "late",
+        "bg2"
+      ],
+      "requests": {
+        "blocker": {
+          "status": 200,
+          "profile": "background",
+          "queued_ms": 0,
+          "finished_s": 0.0
+        },
+        "bg1": {
+          "status": 200,
+          "profile": "background",
+          "queued_ms": 0,
+          "finished_s": 1.73
+        },
+        "late": {
+          "status": 200,
+          "profile": "default",
+          "queued_ms": 1421,
+          "finished_s": 2.32
+        },
+        "bg2": {
+          "status": 200,
+          "profile": "background",
+          "queued_ms": 2159,
+          "finished_s": 4.05
+        }
+      }
+    }
+  },
+  "E_cancellation": {
+    "state_before_disconnect": [
+      "generating"
+    ],
+    "idle_after_disconnect_s": 0.08,
+    "workloads_after": {
+      "reservations": [
+        {
+          "device_bytes": 0,
+          "host_bytes": 1111370240,
+          "kind": "model",
+          "owner": "qwen2.5-1.5b-instruct",
+          "provenance": "estimated: loaded tensor bytes, split by offloaded layers"
+        }
+      ]
+    },
+    "next_request_status": 200,
+    "next_request_s": 0.44
+  },
+  "D_translation_bridge": {
+    "bridge": "membrane-translate-bridge 0.2.0 (PR #3)",
+    "profile": "translation (client key)",
+    "grammar_json_schema": [
+      {
+        "name": "EN->TR navigation",
+        "status": 200,
+        "ms": 5544,
+        "valid": true,
+        "unchanged": 0,
+        "pairs": [
+          [
+            "Home",
+            "Ana Sayfa"
+          ],
+          [
+            "Products",
+            "Ürünler"
+          ],
+          [
+            "Contact us",
+            "İletişim"
+          ],
+          [
+            "Sign in",
+            "Giriş"
+          ]
+        ]
+      },
+      {
+        "name": "TR->EN sentence",
+        "status": 200,
+        "ms": 3916,
+        "valid": true,
+        "unchanged": 0,
+        "pairs": [
+          [
+            "Siparişiniz yarın kargoya verilecek.",
+            "Your order will be shipped tomorrow."
+          ],
+          [
+            "Hesabınızı silmek istediğinizden emin misiniz?",
+            "Are you sure you want to delete your account?"
+          ]
+        ]
+      },
+      {
+        "name": "EN->DE product",
+        "status": 200,
+        "ms": 3210,
+        "valid": true,
+        "unchanged": 0,
+        "pairs": [
+          [
+            "Lightweight waterproof jacket for hiking and everyday use.",
+            "Leichtes Wasserresistendes Hiking- und Alltagsschuh."
+          ]
+        ]
+      },
+      {
+        "name": "EN->FR paragraph",
+        "status": 200,
+        "ms": 4754,
+        "valid": true,
+        "unchanged": 0,
+        "pairs": [
+          [
+            "Our team reviews every request within two business days. If you need urgent help, please call our support line.",
+            "Notre équipe examine chaque demande dans les deux jours de travail. Si vous avez besoin d'aide urgente, veuillez appeler notre ligne de soutien."
+          ]
+        ]
+      },
+      {
+        "name": "EN->JA short",
+        "status": 200,
+        "ms": 3834,
+        "valid": true,
+        "unchanged": 0,
+        "pairs": [
+          [
+            "Thank you for your order.",
+            "あなたの注文ありがとうございます。"
+          ],
+          [
+            "Free shipping on orders over $50.",
+            "50ドル以上のお買い上げで無料配送が適用されます。"
+          ]
+        ]
+      },
+      {
+        "name": "placeholders EN->TR",
+        "status": 200,
+        "ms": 10483,
+        "valid": true,
+        "unchanged": 0,
+        "pairs": [
+          [
+            "Hello {name}, you have %d new messages.",
+            "Merhaba {name}, %d yeni mesaj var."
+          ],
+          [
+            "Welcome back, ${user}!",
+            "Üye döndü, ${user}!"
+          ]
+        ]
+      },
+      {
+        "name": "URL EN->DE",
+        "status": 200,
+        "ms": 3469,
+        "valid": true,
+        "unchanged": 0,
+        "pairs": [
+          [
+            "Read the guide at https://example.com/docs/start before you begin.",
+            "Lesen Sie den Anleitung bei https://example.com/docs/start vorher, bevor Sie beginnen."
+          ]
+        ]
+      },
+      {
+        "name": "repeat EN->TR navigation (cache)",
+        "status": 200,
+        "ms": 2,
+        "valid": true,
+        "unchanged": 0,
+        "pairs": [
+          [
+            "Home",
+            "Ana Sayfa"
+          ],
+          [
+            "Products",
+            "Ürünler"
+          ],
+          [
+            "Contact us",
+            "İletişim"
+          ],
+          [
+            "Sign in",
+            "Giriş"
+          ]
+        ]
+      }
+    ],
+    "prompt_only": [
+      {
+        "name": "EN->TR navigation",
+        "status": 200,
+        "ms": 4040,
+        "valid": true,
+        "unchanged": 0,
+        "pairs": [
+          [
+            "Home",
+            "Ana Sayfa"
+          ],
+          [
+            "Products",
+            "Ürünler"
+          ],
+          [
+            "Contact us",
+            "İletişim"
+          ],
+          [
+            "Sign in",
+            "Giriş"
+          ]
+        ]
+      },
+      {
+        "name": "TR->EN sentence",
+        "status": 200,
+        "ms": 2591,
+        "valid": true,
+        "unchanged": 0,
+        "pairs": [
+          [
+            "Siparişiniz yarın kargoya verilecek.",
+            "Your order will be shipped tomorrow."
+          ],
+          [
+            "Hesabınızı silmek istediğinizden emin misiniz?",
+            "Are you sure you want to delete your account?"
+          ]
+        ]
+      },
+      {
+        "name": "EN->DE product",
+        "status": 200,
+        "ms": 2192,
+        "valid": true,
+        "unchanged": 0,
+        "pairs": [
+          [
+            "Lightweight waterproof jacket for hiking and everyday use.",
+            "Leichtes Wasserresistendes Hiking- und Alltagsschuh."
+          ]
+        ]
+      },
+      {
+        "name": "EN->FR paragraph",
+        "status": 200,
+        "ms": 3013,
+        "valid": true,
+        "unchanged": 0,
+        "pairs": [
+          [
+            "Our team reviews every request within two business days. If you need urgent help, please call our support line.",
+            "Notre équipe examine chaque demande dans les deux jours de travail. Si vous avez besoin d'aide urgente, veuillez appeler notre ligne de soutien."
+          ]
+        ]
+      },
+      {
+        "name": "EN->JA short",
+        "status": 200,
+        "ms": 2639,
+        "valid": true,
+        "unchanged": 0,
+        "pairs": [
+          [
+            "Thank you for your order.",
+            "あなたの注文ありがとうございます。"
+          ],
+          [
+            "Free shipping on orders over $50.",
+            "50ドル以上のお買い上げで無料配送が適用されます。"
+          ]
+        ]
+      },
+      {
+        "name": "placeholders EN->TR",
+        "status": 200,
+        "ms": 7257,
+        "valid": true,
+        "unchanged": 0,
+        "pairs": [
+          [
+            "Hello {name}, you have %d new messages.",
+            "Merhaba {name}, %d yeni mesaj var."
+          ],
+          [
+            "Welcome back, ${user}!",
+            "Üye döndü, ${user}!"
+          ]
+        ]
+      },
+      {
+        "name": "URL EN->DE",
+        "status": 200,
+        "ms": 2451,
+        "valid": true,
+        "unchanged": 0,
+        "pairs": [
+          [
+            "Read the guide at https://example.com/docs/start before you begin.",
+            "Lesen Sie den Anleitung bei https://example.com/docs/start vorher, bevor Sie beginnen."
+          ]
+        ]
+      },
+      {
+        "name": "repeat EN->TR navigation (cache)",
+        "status": 200,
+        "ms": 5,
+        "valid": true,
+        "unchanged": 0,
+        "pairs": [
+          [
+            "Home",
+            "Ana Sayfa"
+          ],
+          [
+            "Products",
+            "Ürünler"
+          ],
+          [
+            "Contact us",
+            "İletişim"
+          ],
+          [
+            "Sign in",
+            "Giriş"
+          ]
+        ]
+      }
+    ],
+    "summary": "8/8 valid in both modes with identical text; grammar mode ~35% slower per call; placeholder request needed split+retry in both; two fluent mistranslations (DE 'jacket'->'Schuh', TR 'Welcome back'->'Üye döndü')"
+  }
+}

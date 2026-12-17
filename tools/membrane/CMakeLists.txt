@@ -191,6 +191,30 @@ target_include_directories(membrane_structured_output PUBLIC
   ${CMAKE_SOURCE_DIR}/tools/membrane
   ${MEMBRANE_NLOHMANN_JSON_INCLUDE_DIR})
 
+# v1.3 (Milestones O and P): resource budgets, reservation ledger,
+# workload profiles/identity and the priority scheduler.
+add_library(membrane_workload_engine STATIC workload_engine.cpp)
+set_target_properties(membrane_workload_engine PROPERTIES
+  CXX_STANDARD 17
+  CXX_STANDARD_REQUIRED ON)
+find_package(Threads REQUIRED)
+target_link_libraries(membrane_workload_engine PUBLIC membrane_sanitizers
+  membrane_fs_util Threads::Threads)
+target_include_directories(membrane_workload_engine PUBLIC
+  ${CMAKE_SOURCE_DIR}/tools/membrane
+  ${MEMBRANE_NLOHMANN_JSON_INCLUDE_DIR})
+
+# v1.3 (Milestone Q): local calibration store, fit and evaluation (pure).
+add_library(membrane_calibration STATIC calibration.cpp)
+set_target_properties(membrane_calibration PROPERTIES
+  CXX_STANDARD 17
+  CXX_STANDARD_REQUIRED ON)
+target_link_libraries(membrane_calibration PUBLIC membrane_sanitizers
+  membrane_fs_util)
+target_include_directories(membrane_calibration PUBLIC
+  ${CMAKE_SOURCE_DIR}/tools/membrane
+  ${MEMBRANE_NLOHMANN_JSON_INCLUDE_DIR})
+
 add_library(membrane_server STATIC server.cpp)
 set_target_properties(membrane_server PROPERTIES
   CXX_STANDARD 17
@@ -198,7 +222,8 @@ set_target_properties(membrane_server PROPERTIES
 target_link_libraries(membrane_server PUBLIC membrane_registry_core
   membrane_runtime_session membrane_cpp_httplib membrane_product_cli
   membrane_utf8_stream membrane_chat_finish_reason membrane_server_config
-  membrane_adaptive_controller membrane_structured_output llama)
+  membrane_adaptive_controller membrane_structured_output
+  membrane_workload_engine membrane_sha256 membrane_calibration llama)
 target_include_directories(membrane_server PUBLIC
   ${CMAKE_SOURCE_DIR}/tools/membrane)
 target_include_directories(membrane_server PRIVATE
@@ -411,6 +436,7 @@ target_link_libraries(membrane_plan_cmd PUBLIC membrane_sanitizers
   membrane_gpu_device membrane_runtime_session membrane_kv_store_telemetry
   membrane_plan membrane_plan_v2_resolver membrane_product_cli
   membrane_runtime_plan_assessment membrane_runtime_adapters
+  membrane_workload_engine
   membrane_runtime_cmd membrane_ui llama)
 target_include_directories(membrane_plan_cmd PUBLIC
   ${CMAKE_SOURCE_DIR}/tools/membrane)
@@ -682,7 +708,23 @@ target_include_directories(membrane_adaptive_cmd PUBLIC
   ${CMAKE_SOURCE_DIR}/tools/membrane-run
   ${MEMBRANE_NLOHMANN_JSON_INCLUDE_DIR})
 
-add_executable(membrane main.cpp model_cmd.cpp)
+# v1.3: `membrane budget|profile|workloads` (workload_cmd.cpp).
+add_library(membrane_workload_cmd STATIC workload_cmd.cpp)
+set_target_properties(membrane_workload_cmd PROPERTIES
+  CXX_STANDARD 17
+  CXX_STANDARD_REQUIRED ON)
+target_link_libraries(membrane_workload_cmd PUBLIC membrane_sanitizers
+  membrane_workload_engine membrane_sha256 membrane_fs_util
+  membrane_server_config membrane_cpp_httplib membrane_ui)
+if(WIN32)
+  target_link_libraries(membrane_workload_cmd PUBLIC bcrypt)
+endif()
+target_include_directories(membrane_workload_cmd PUBLIC
+  ${CMAKE_SOURCE_DIR}/tools/membrane
+  ${CMAKE_SOURCE_DIR}/include
+  ${MEMBRANE_NLOHMANN_JSON_INCLUDE_DIR})
+
+add_executable(membrane main.cpp model_cmd.cpp calibrate_cmd.cpp)
 set_target_properties(membrane PROPERTIES
   CXX_STANDARD 17
   CXX_STANDARD_REQUIRED ON)
@@ -695,7 +737,7 @@ target_link_libraries(membrane PRIVATE membrane_registry_core
   membrane_plan_cmd membrane_runtime_cmd membrane_observe_cmd
   membrane_advise_cmd membrane_apply_cmd membrane_adaptive_cmd membrane_ui
   membrane_orchestrate_cmd membrane_models_cmd membrane_dashboard_cmd
-  membrane_service_state membrane_cli_shared llama)
+  membrane_service_state membrane_cli_shared membrane_workload_cmd llama)
 target_include_directories(membrane PRIVATE
   ${CMAKE_SOURCE_DIR}/tools/membrane-run
   ${CMAKE_SOURCE_DIR}/tools/membrane-llama-runtime
@@ -1226,6 +1268,24 @@ if(MEMBRANE_BUILD_TESTS)
   target_include_directories(test_structured_output PRIVATE
     ${CMAKE_SOURCE_DIR}/tests/unit)
   add_test(NAME test_structured_output COMMAND test_structured_output)
+
+  add_executable(test_workload_engine test_workload_engine.cpp)
+  set_target_properties(test_workload_engine PROPERTIES
+    CXX_STANDARD 17
+    CXX_STANDARD_REQUIRED ON)
+  target_link_libraries(test_workload_engine PRIVATE membrane_workload_engine)
+  target_include_directories(test_workload_engine PRIVATE
+    ${CMAKE_SOURCE_DIR}/tests/unit)
+  add_test(NAME test_workload_engine COMMAND test_workload_engine)
+
+  add_executable(test_calibration test_calibration.cpp)
+  set_target_properties(test_calibration PROPERTIES
+    CXX_STANDARD 17
+    CXX_STANDARD_REQUIRED ON)
+  target_link_libraries(test_calibration PRIVATE membrane_calibration)
+  target_include_directories(test_calibration PRIVATE
+    ${CMAKE_SOURCE_DIR}/tests/unit)
+  add_test(NAME test_calibration COMMAND test_calibration)
 
   add_executable(test_systemd_unit test_systemd_unit.cpp)
   set_target_properties(test_systemd_unit PROPERTIES

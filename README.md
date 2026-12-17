@@ -99,7 +99,18 @@ measurements instead of guesses.
 - **Can adapt, if you opt in.** Adaptive mode is off by default and bounded when
   on: it reacts to *sustained* pressure, with cooldowns, and never overrides
   your manual changes.
-- **Serves a local OpenAI-compatible API** at `http://127.0.0.1:8642/v1`.
+- **Serves a local OpenAI-compatible API** at `http://127.0.0.1:8642/v1`, with
+  grammar-enforced [JSON output](docs/structured-output.md) and real sampling.
+- **Lets several apps share it within limits you set.** A [resource budget](docs/resource-budgets.md)
+  caps how much RAM/VRAM MEMBRANE plans to use; [workload profiles](docs/workload-profiles.md)
+  let an editor's requests overtake background jobs without starving them. Every
+  admit/queue/reject decision says why. These are admission limits on MEMBRANE's own
+  estimated use, not operating-system limits.
+- **Routes and falls back within your list.** `"model": "auto"` picks the first model from a
+  profile's own list that is installed and fits; fallback to the next is opt-in and bounded
+  ([model routing](docs/model-routing.md)). Background work can wait while the GPU is busy.
+- **Learns this computer, if you ask.** `membrane calibrate` measures a model's real memory use
+  here, so admission stops relying on theory alone.
 
 ![MEMBRANE sits between apps and runtimes](docs/assets/brand/membrane-architecture.svg)
 
@@ -140,6 +151,10 @@ not a complete OpenAI API.
 | `membrane advise` | Read-only findings and recommendations. |
 | `membrane apply` | Dry run of what advice could be applied; `--yes` applies. |
 | `membrane adaptive status` | Show, enable or disable opt-in adaptation. |
+| `membrane budget` | Show or set the RAM/VRAM budget the server and planner stay within. |
+| `membrane profile` | Workload profiles (priority, queue) and client keys for apps. |
+| `membrane workloads` | What the running server is doing: running, queued, reserved. |
+| `membrane calibrate MODEL` | Opt-in: measure the model's memory and speed on this computer. |
 | `membrane run MODEL` | Choose the runtime that fits and say why (`--explain` changes nothing). |
 | `membrane doctor` | Diagnose installation, hardware and service. |
 
@@ -164,7 +179,8 @@ hardware picture but does not execute across multiple GPUs. Details:
 
 - No multi-GPU execution or distributed orchestration.
 - No tool calling or embeddings (rejected explicitly, never dropped). `response_format` supports `json_object` and a [JSON Schema subset](docs/structured-output.md), enforced by grammar.
-- No authentication: the server binds to loopback, and that is the security boundary.
+- No authentication for inference: the server binds to loopback, and that is the security boundary.
+  Client keys (`membrane profile add-client`) select a workload profile; they do not lock the server.
 - No claim that it makes any runtime faster; measured results are scoped and listed in
   [direct-cli-and-results](docs/direct-cli-and-results.md).
 
@@ -175,17 +191,22 @@ hardware picture but does not execute across multiple GPUs. Details:
 | Start | [Quickstart](docs/quickstart.md) · [Install](docs/install.md) · [CLI reference](docs/cli-reference.md) · [Troubleshooting](docs/troubleshooting.md) |
 | Concepts | [Architecture](docs/architecture.md) · [Planner](docs/planner-v2-foundation.md) · [Observability](docs/observability.md) · [Memory intelligence](docs/memory-intelligence.md) |
 | Control | [Active control](docs/active-control.md) · [Adaptive runtime](docs/adaptive-runtime.md) · [Orchestration](docs/orchestration.md) |
+| Sharing | [Resource budgets](docs/resource-budgets.md) · [Workload profiles and scheduling](docs/workload-profiles.md) · [Calibration](docs/calibration.md) · [Model routing](docs/model-routing.md) · [Structured output](docs/structured-output.md) · [Design](docs/design/workload-engine.md) |
 | Runtimes and API | [Support matrix](docs/support-matrix.md) · [API contract](docs/api-contract.md) · [Client compatibility](docs/client-compatibility.md) · [Integrations](docs/integrations.md) |
 | Trust | [Security model](docs/security-model.md) · [Model quality](docs/model-quality.md) · [Direct CLI, build options and measured results](docs/direct-cli-and-results.md) |
-| Project | [Brand](docs/brand.md) · [Release v1.2.1](docs/release-v1.2.1.md) · [Changelog](CHANGELOG.md) |
+| Project | [Brand](docs/brand.md) · [Release v1.3.0](docs/release-v1.3.0.md) · [Changelog](CHANGELOG.md) |
 
 ## Status and limitations
 
-Release: latest stable tag `v1.2.1` ([notes](docs/release-v1.2.1.md),
-[upgrading from v1.1](docs/upgrade-v1.1-to-v1.2.md); v1.2.0 → v1.2.1 is a drop-in patch). Everything in it is additive:
-the OpenAI-compatible API v1, the `--json` shapes and existing configs are unchanged.
+Release: latest stable tag `v1.3.0` ([notes](docs/release-v1.3.0.md), including how to upgrade). Everything in it is additive:
+the OpenAI-compatible API v1, the `--json` shapes and existing configs are unchanged. The one behavior change: a non-zero
+`temperature` now samples instead of being ignored.
 
 - The OpenAI-compatible API is a subset, not the complete API.
+- Budgets and profiles govern MEMBRANE's own work. They are admission limits based on estimates
+  (or your [calibration](docs/calibration.md)), not operating-system memory limits, and a running
+  request is never interrupted to make room.
+- Valid JSON is not a correct answer: grammar enforcement guarantees the shape, not the content.
 - macOS and Windows archives are unsigned. The Windows ZIP is CPU only; a Windows Vulkan build ran on one RTX 5060 laptop during the [2026-12 audit](docs/audits/stability-and-product-review.md) but is not shipped yet.
 - Ollama and vLLM support was validated against mock servers that follow the audited
   API shapes, not live daemons. Adaptive behavior was validated on a synthetic timeline.
