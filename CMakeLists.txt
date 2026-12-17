@@ -500,6 +500,8 @@ if(MEMBRANE_PORTABLE_CPU AND CMAKE_SYSTEM_PROCESSOR MATCHES "^(x86_64|AMD64|amd6
     set(${_membrane_isa} OFF CACHE BOOL "" FORCE)
   endforeach()
   message(STATUS "MEMBRANE_PORTABLE_CPU: ggml CPU code pinned to AVX2/FMA/F16C")
+  # v1.3: main() checks the CPU first (include/membrane/cpu_baseline.h).
+  add_compile_definitions(MEMBRANE_REQUIRE_AVX2=1)
 endif()
 
 if(MEMBRANE_ENABLE_LLAMA)

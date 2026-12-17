@@ -26,7 +26,7 @@
  * pure passthrough to the real <time.h>.
  */
 
-#ifdef _WIN32
+#if defined(_WIN32) && !defined(__MINGW32__)
 # include <time.h>
 # include "membrane/windows_lean.h"
 
@@ -53,6 +53,9 @@ static inline int	clock_gettime(int clk_id, struct timespec *ts)
 }
 #else
 # include <time.h>
+# if defined(__MINGW32__) && !defined(CLOCK_MONOTONIC_RAW)
+#  define CLOCK_MONOTONIC_RAW CLOCK_MONOTONIC
+# endif
 #endif
 
 #endif

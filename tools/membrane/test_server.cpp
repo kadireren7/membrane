@@ -497,23 +497,92 @@ static void	test_chat_tool_choice_rejected(void)
 		"error code is UNSUPPORTED_TOOL_CALLING");
 }
 
-static void	test_chat_response_format_json_rejected(void)
+/* v1.3: json_object/json_schema are now supported (grammar-enforced);
+ * what is still rejected before any model work is an unknown type,
+ * a schema outside the subset, and structured output while streaming. */
+static json	chat_post(const json &req)
 {
 	httplib::Client	cli("127.0.0.1", TEST_PORT);
-	json			req = {{"model", "smol"},
-			{"messages", json::array({{{"role", "user"}, {"content", "hi"}}})},
-			{"response_format", {{"type", "json_object"}}}};
 	auto			res = cli.Post("/v1/chat/completions", req.dump(),
 			"application/json");
+	json			out = {{"status", res ? res->status : -1}};
 
-	TEST_ASSERT(res != nullptr && res->status == 400,
-		"response_format type \"json_object\" is rejected explicitly -- "
-		"this server has no constrained-decoding path that could "
-		"actually honor it (Section 14 of the task)");
-	json	body = json::parse(res->body);
+	if (res != nullptr && !res->body.empty())
+		out["body"] = json::parse(res->body, nullptr, false);
+	return (out);
+}
 
-	TEST_ASSERT(body["error"]["code"] == "UNSUPPORTED_RESPONSE_FORMAT",
-		"error code is UNSUPPORTED_RESPONSE_FORMAT");
+static json	hi_request(void)
+{
+	return (json{{"model", "nonexistent"}, {"messages", json::array({
+		{{"role", "user"}, {"content", "hi"}}})}});
+}
+
+static void	test_chat_response_format_json_rejected(void)
+{
+	json	req = hi_request();
+	json	r;
+
+	req["response_format"] = {{"type", "xml"}};
+	r = chat_post(req);
+	TEST_ASSERT(r["status"] == 400 && r["body"]["error"]["code"]
+		== "UNSUPPORTED_RESPONSE_FORMAT", "unknown response_format type");
+	req["response_format"] = {{"type", "json_object"}};
+	req["stream"] = true;
+	r = chat_post(req);
+	TEST_ASSERT(r["status"] == 400 && r["body"]["error"]["code"]
+		== "UNSUPPORTED_STREAMING_RESPONSE_FORMAT",
+		"structured output while streaming is rejected, never unvalidated");
+	req.erase("stream");
+	req["stop"] = "}";
+	r = chat_post(req);
+	TEST_ASSERT(r["status"] == 400 && r["body"]["error"]["code"]
+		== "INVALID_REQUEST", "stop + json_object rejected");
+	req.erase("stop");
+	req["response_format"] = {{"type", "json_schema"}, {"json_schema",
+		{{"name", "x"}, {"schema", {{"type", "object"}, {"properties",
+			{{"a", {{"type", "string"}, {"pattern", "^a$"}}}}},
+			{"required", {"a"}}}}}}};
+	r = chat_post(req);
+	TEST_ASSERT(r["status"] == 400 && r["body"]["error"]["code"]
+		== "UNSUPPORTED_SCHEMA", "schema keyword outside the subset");
+}
+
+static void	test_chat_structured_and_sampling_accepted_shape(void)
+{
+	json	req = hi_request();
+	json	r;
+
+	req["response_format"] = {{"type", "json_object"}};
+	req["temperature"] = 0.7;
+	req["top_p"] = 0.9;
+	req["top_k"] = 40;
+	req["seed"] = 42;
+	r = chat_post(req);
+	TEST_ASSERT(r["status"] == 404 && r["body"]["error"]["code"]
+		== "MODEL_NOT_FOUND", "a valid json_object + sampling request "
+		"passes validation and reaches model resolution");
+}
+
+static void	test_chat_sampling_ranges_rejected(void)
+{
+	const json	bad[] = {
+		{{"temperature", 2.5}}, {{"temperature", -0.1}},
+		{{"temperature", "hot"}}, {{"top_p", 0}}, {{"top_p", 1.5}},
+		{{"top_k", -1}}, {{"top_k", 1.5}}, {{"seed", -1}},
+		{{"seed", 4294967295LL}}, {{"n", 2}},
+	};
+
+	for (const auto &field : bad)
+	{
+		json	req = hi_request();
+
+		req.update(field);
+		json	r = chat_post(req);
+
+		TEST_ASSERT(r["status"] == 400 && r["body"]["error"]["code"]
+			== "INVALID_REQUEST", "out-of-range sampling field rejected");
+	}
 }
 
 static void	test_chat_response_format_text_not_rejected(void)
@@ -882,6 +951,8 @@ int	main(void)
 	test_chat_tools_rejected();
 	test_chat_tool_choice_rejected();
 	test_chat_response_format_json_rejected();
+	test_chat_structured_and_sampling_accepted_shape();
+	test_chat_sampling_ranges_rejected();
 	test_chat_response_format_text_not_rejected();
 	test_chat_stop_too_many_entries_rejected();
 	test_chat_stop_non_string_entry_rejected();

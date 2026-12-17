@@ -84,8 +84,66 @@ static void	test_cpu_resident_layer_returns_cpu_device(void)
 		"layer_on_gpu[1]=0 returns the real CPU backend device");
 }
 
+/* v1.3 (Milestone N2): sampler-chain construction. Sampling itself needs
+ * a loaded model and is covered by the bounded real-inference checks. */
+static void	test_sampling_default_is_argmax(void)
+{
+	membrane_sampling_params_t	p = {};
+
+	TEST_ASSERT(!membrane_sampling_is_custom(NULL), "NULL keeps argmax");
+	p.top_p = 0.5f;
+	p.top_k = 10;
+	p.seed = 1;
+	TEST_ASSERT(!membrane_sampling_is_custom(&p),
+		"temperature 0 without a grammar keeps argmax (top_p/top_k ignored)");
+	TEST_ASSERT(membrane_sampling_chain_create(NULL, &p, NULL) == NULL,
+		"no chain is built for the argmax path");
+}
+
+static void	test_sampling_chain_shape(void)
+{
+	membrane_sampling_params_t	p = {};
+	struct llama_sampler		*c;
+	bool						failed = true;
+
+	p.temperature = 0.7f;
+	p.top_p = 0.9f;
+	p.top_k = 40;
+	p.seed = 42;
+	c = membrane_sampling_chain_create(NULL, &p, &failed);
+	TEST_ASSERT(c != NULL && !failed, "sampled chain built");
+	TEST_ASSERT(llama_sampler_chain_n(c) == 4, "top_k, top_p, temp, dist");
+	llama_sampler_free(c);
+	p.top_p = 1.0f;
+	p.top_k = 0;
+	c = membrane_sampling_chain_create(NULL, &p, &failed);
+	TEST_ASSERT(c != NULL && llama_sampler_chain_n(c) == 2,
+		"disabled top_p/top_k are not added: temp, dist");
+	llama_sampler_free(c);
+}
+
+static void	test_sampling_grammar(void)
+{
+	membrane_sampling_params_t	p = {};
+	struct llama_sampler		*c;
+	bool						failed = true;
+
+	p.grammar = "root ::= \"yes\" | \"no\"";
+	c = membrane_sampling_chain_create(NULL, &p, &failed);
+	TEST_ASSERT(c != NULL && !failed && llama_sampler_chain_n(c) == 2,
+		"grammar + greedy");
+	llama_sampler_free(c);
+	p.grammar = "root ::= (";
+	c = membrane_sampling_chain_create(NULL, &p, &failed);
+	TEST_ASSERT(c == NULL && failed,
+		"an uncompilable grammar fails loudly, never runs unconstrained");
+}
+
 int	main(void)
 {
+	test_sampling_default_is_argmax();
+	test_sampling_chain_shape();
+	test_sampling_grammar();
 	test_null_map_falls_back_to_default();
 	test_null_layer_on_gpu_falls_back_to_default();
 	test_out_of_range_index_falls_back_to_default();

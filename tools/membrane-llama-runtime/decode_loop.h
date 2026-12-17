@@ -62,6 +62,10 @@ typedef struct s_gen_run_result
 											 * fixed v1.0.0 correctness
 											 * gap -- see chat_finish_
 											 * reason.h, tools/membrane). */
+	bool								grammar_failed = false;	/* v1.3:
+											 * the requested grammar could
+											 * not be compiled; no token was
+											 * generated (ok is false). */
 }	gen_run_result_t;
 
 /* See decode_loop.cpp for the full free-running/teacher-forced
@@ -71,6 +75,35 @@ typedef struct s_gen_run_result
  * teacher-forced pass's replayed tokens (those aren't "new" output). */
 typedef void (*membrane_token_cb_t)(const char *piece, size_t piece_len,
 	int step, void *user_data);
+
+/* v1.3 (Milestone N): per-request token selection. A NULL pointer, or
+ * temperature <= 0 with no grammar, keeps the historical argmax path,
+ * byte-identical to every pre-v1.3 caller. Otherwise run_generation()
+ * builds ONE llama_sampler chain owned by that call alone (never shared
+ * between requests): [grammar ->] greedy, or [grammar ->] top_k ->
+ * top_p -> temp -> dist(seed). grammar is GBNF text whose start rule is
+ * "root"; if llama.cpp cannot compile it the call fails with
+ * out->grammar_failed -- never a silent unconstrained generation. */
+typedef struct s_membrane_sampling_params
+{
+	float		temperature;	/* <= 0: greedy (argmax) */
+	float		top_p;			/* >= 1.0: disabled */
+	int32_t		top_k;			/* <= 0: disabled */
+	uint32_t	seed;			/* used only when temperature > 0 */
+	const char	*grammar;		/* NULL or "": unconstrained */
+}	membrane_sampling_params_t;
+
+/* True iff params selects anything other than the plain argmax path. */
+bool	membrane_sampling_is_custom(const membrane_sampling_params_t *params);
+
+/* Builds the chain described above for one generation. Returns NULL iff
+ * params is not custom (caller uses argmax) and sets *grammar_failed iff
+ * a grammar was requested but could not be compiled. vocab may be NULL
+ * only to check that a grammar compiles (the result must then never be
+ * used for sampling). Caller frees with llama_sampler_free(). */
+struct llama_sampler	*membrane_sampling_chain_create(
+			const llama_vocab *vocab, const membrane_sampling_params_t *params,
+			bool *grammar_failed);
 
 /* Phase 24: out_first_token_ms, iff non-NULL, is always written on
  * return -- the wall-clock duration (milliseconds, CLOCK_MONOTONIC via
@@ -117,7 +150,8 @@ void	run_generation(llama_context *ctx, const llama_vocab *vocab,
 			double *out_first_token_ms = NULL,
 			const std::atomic<bool> *cancel_flag = NULL,
 			bool *out_cancelled = NULL,
-			bool render_special_tokens = true);
+			bool render_special_tokens = true,
+			const membrane_sampling_params_t *sampling = NULL);
 
 /* Phase 12H: optional static per-layer KV device residency map,
  * threaded through to llama_context_params.kv_dev_override at
@@ -191,7 +225,8 @@ bool	run_kv_store_pass(llama_model *model,
 			int *out_failure_stage = NULL,
 			const std::atomic<bool> *cancel_flag = NULL,
 			bool *out_cancelled = NULL,
-			bool render_special_tokens = true);
+			bool render_special_tokens = true,
+			const membrane_sampling_params_t *sampling = NULL);
 
 /* Phase 7 analogue of the Phase 6 aligned-behavior comparison, for the
  * kv-store telemetry struct. `a` is the native-storage reference pass,

@@ -79,12 +79,13 @@ const rfRes = await fetch(`${base}/v1/chat/completions`, {
 	body: JSON.stringify({
 		model: "node-client-check-nonexistent-model",
 		messages: [{ role: "user", content: "hi" }],
-		response_format: { type: "json_object" },
+		response_format: { type: "xml" },
 	}),
 });
 const rfBody = await rfRes.json();
-check("POST with response_format \"json_object\" is rejected with "
-	+ "UNSUPPORTED_RESPONSE_FORMAT", rfRes.status === 400
+check("POST with an unknown response_format type is rejected with "
+	+ "UNSUPPORTED_RESPONSE_FORMAT (v1.3: json_object/json_schema are "
+	+ "supported)", rfRes.status === 400
 	&& rfBody?.error?.code === "UNSUPPORTED_RESPONSE_FORMAT",
 	JSON.stringify(rfBody));
 

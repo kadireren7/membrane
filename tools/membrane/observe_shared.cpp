@@ -112,7 +112,9 @@ void	membrane_observe_build_gpu_fields(bool gpu_enumerated,
 	membrane_obs_u64_set(&s->vram_total_bytes, d.memory_total,
 		MEMBRANE_OBS_PROV_MEASURED, "ggml_backend_dev_memory");
 	membrane_obs_u64_set(&s->vram_free_bytes, d.memory_free,
-		MEMBRANE_OBS_PROV_MEASURED, "ggml_backend_dev_memory");
+		MEMBRANE_OBS_PROV_MEASURED,
+		d.memory_free_source == MEMBRANE_GPU_FREE_SOURCE_NVML
+		? "nvml_system_wide" : "ggml_backend_dev_memory");
 }
 
 /* ------------------------------------------------------------------ */
