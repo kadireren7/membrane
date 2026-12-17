@@ -52,6 +52,12 @@
       "title": "plan header names installed variant",
       "label": "REAL",
       "evidence": "same laptop"
+    },
+    {
+      "id": "D9",
+      "title": "stdout flushed before exit; a failed write is never reported as success",
+      "label": "SOURCE_ANALYSIS",
+      "evidence": "one Windows CI run (job 154033338260) received observe --json truncated at ~4 KiB with exit 0; not reproduced in 21 local runs; package-acceptance now prints size and tail of invalid JSON"
     }
   ],
   "package_matrix": {

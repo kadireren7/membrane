@@ -132,6 +132,8 @@ fi
 
 step "8. observe / advise / apply (dry run) / adaptive / run --explain"
 "$M" observe --json > "$WORK/observe.json"
+python3 -c "import json,sys; json.load(open(sys.argv[1], encoding='utf-8'))" "$WORK/observe.json" 2>/dev/null \
+	|| { echo "observe --json output is not valid JSON ($(wc -c < "$WORK/observe.json") bytes); its end:"; tail -c 300 "$WORK/observe.json"; echo; fail "observe --json output incomplete"; }
 RAM="$(jget "d['host_memory']['total_bytes']['known']" < "$WORK/observe.json")"
 SRC="$(jget "d['host_memory']['total_bytes']['source']" < "$WORK/observe.json")"
 echo "observe host RAM known=$RAM source=$SRC"

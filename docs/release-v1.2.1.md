@@ -37,6 +37,10 @@ to the browser issues fixed here.
   before integrated). On an iGPU + dGPU laptop they described the iGPU.
 - **`plan <installed model>`** no longer says "not installed" when it suggests
   a different variant; it names the installed one.
+- **Output is never silently cut short.** `membrane` flushes its output before
+  exiting and exits with code 4 if writing it failed. A Windows CI run once
+  got `observe --json` truncated after 4 KiB with exit code 0; the cause was
+  not reproduced, but such a failure can no longer look like success.
 
 ## Upgrading from v1.2.0
 

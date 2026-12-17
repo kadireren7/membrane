@@ -16,6 +16,8 @@ audit: [docs/audits/stability-and-product-review.md](docs/audits/stability-and-p
 - Windows `doctor` no longer reports Task Scheduler as unavailable.
 - `plan`/`observe` describe the discrete GPU inference uses; `plan` names the
   installed variant.
+- `membrane` flushes stdout before exiting and fails (exit 4) if the write
+  failed, instead of possibly truncating `--json` output with exit 0.
 
 ## [1.2.0] — 2026-10-11 — macOS and Windows as real product platforms
 

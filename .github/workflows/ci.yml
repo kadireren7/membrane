@@ -1114,14 +1114,20 @@ jobs:
       - name: Install dependencies
         run: |
           sudo apt-get update
-          sudo apt-get install -y cmake dpkg-dev libcurl4-openssl-dev libvulkan-dev glslc
+          sudo apt-get install -y cmake dpkg-dev libcurl4-openssl-dev libvulkan-dev glslc \
+            spirv-headers
 
       # Both variants, like the official release: membrane_<v>_amd64.deb is
       # the Vulkan-enabled build (CPU fallback), membrane-cpu_<v>_amd64.deb
       # the CPU-only one. Before v1.2.1 this job built only the CPU variant.
       - name: Run scripts/build-release.sh (CPU and Vulkan backends)
         run: |
-          bash scripts/build-release.sh --backend both --out-dir dist --jobs 2
+          bash scripts/build-release.sh --backend both --out-dir dist --jobs 2 || {
+            for f in /tmp/build-release-*-configure.log /tmp/build-release-*-build.log; do
+              [ -f "$f" ] && { echo "== $f (tail)"; tail -60 "$f"; }
+            done
+            exit 1
+          }
 
       - name: Verify real artifacts were produced
         run: |

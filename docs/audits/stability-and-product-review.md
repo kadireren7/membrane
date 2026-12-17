@@ -116,6 +116,14 @@ exact cause.
 
 ## 4. Fixes completed (PR #100)
 
+**D9 (P2, found during the v1.2.1 release prep).** One Windows CI run got
+`membrane observe --json` cut off after the first 4 KiB stdio buffer while
+the process exited 0 (job 154033338260). Not reproduced in 21 local runs, with
+and without a running server. Fix in the release-prep PR: `main` flushes
+stdout itself and exits 4 if that fails (a reader closing the pipe early is
+not a failure); the acceptance script prints the size and end of invalid JSON.
+Root cause still unknown.
+
 Commits: `1543bd6` (D1, D5, CI), `b98dc70` (D6, macOS runner), `e56a990` (D2),
 `8de9e26` (D7, D8), `f17c0b1` (D3/D4, parity job; reverts an unproven
 `-ffp-contract=off` change from `1543bd6`), `0d4ba4f` (disconnect check
