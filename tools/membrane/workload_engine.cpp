@@ -118,7 +118,8 @@ bool	membrane_budget_from_json(const json &j, s_membrane_budget *out,
 {
 	static const std::set<std::string>	keys = {"max_host_ram",
 		"max_device_memory", "reserved_host_ram", "reserved_device_memory",
-		"max_concurrent_requests", "context_limit"};
+		"max_concurrent_requests", "context_limit",
+		"defer_background_below_free_vram"};
 	s_membrane_budget	b;
 
 	if (!j.is_object())
@@ -133,7 +134,9 @@ bool	membrane_budget_from_json(const json &j, s_membrane_budget *out,
 			&b.reserved_device_memory_bytes, err)
 		|| !int_field(j, "max_concurrent_requests", 0, 64,
 			&b.max_concurrent_requests, err)
-		|| !int_field(j, "context_limit", 0, 1 << 22, &b.context_limit, err))
+		|| !int_field(j, "context_limit", 0, 1 << 22, &b.context_limit, err)
+		|| !size_field(j, "defer_background_below_free_vram",
+			&b.defer_background_below_free_vram_bytes, err))
 		return (false);
 	if (b.reserved_host_ram_bytes > 0 && (b.max_host_ram_bytes == 0
 			|| b.reserved_host_ram_bytes >= b.max_host_ram_bytes))
@@ -158,6 +161,8 @@ json	membrane_budget_to_json(const s_membrane_budget &b)
 		{"reserved_device_memory_bytes", sz(b.reserved_device_memory_bytes)},
 		{"max_concurrent_requests", n(b.max_concurrent_requests)},
 		{"context_limit", n(b.context_limit)},
+		{"defer_background_below_free_vram_bytes",
+			sz(b.defer_background_below_free_vram_bytes)},
 		{"enforcement", "admission limit on MEMBRANE's own estimated usage; "
 			"not an operating-system memory limit"}});
 }
@@ -436,7 +441,8 @@ bool	membrane_workload_config_from_json(const json &j,
 		"default_profile"};
 	static const std::set<std::string>	pkeys = {"name", "description",
 		"priority", "max_concurrency", "queue_limit", "max_tokens_cap",
-		"default_deadline_ms"};
+		"default_deadline_ms", "models", "max_fallbacks",
+		"require_structured_output"};
 	static const std::set<std::string>	ckeys = {"name", "key_sha256",
 		"profile"};
 	s_membrane_workload_config	cfg;
@@ -473,8 +479,38 @@ bool	membrane_workload_config_from_json(const json &j,
 			|| !int_field(pj, "max_tokens_cap", 0, 1 << 20,
 				&p.max_tokens_cap, err)
 			|| !int_field(pj, "default_deadline_ms", 0, 3600000,
-				&p.default_deadline_ms, err))
+				&p.default_deadline_ms, err)
+			|| !int_field(pj, "max_fallbacks", 0, 3, &p.max_fallbacks, err))
 			return (false);
+		if (pj.contains("models"))
+		{
+			if (!pj["models"].is_array() || pj["models"].size() > 8)
+				return (*err = "\"models\" must be a list of at most 8 model "
+					"names", false);
+			for (const auto &m : pj["models"])
+			{
+				if (!m.is_string() || m.get<std::string>().empty()
+					|| m.get<std::string>().size() > 128
+					|| m.get<std::string>() == "auto")
+					return (*err = "every entry of \"models\" must be a "
+						"registered model name", false);
+				if (std::find(p.models.begin(), p.models.end(),
+						m.get<std::string>()) != p.models.end())
+					return (*err = "model '" + m.get<std::string>()
+						+ "' is listed twice", false);
+				p.models.push_back(m.get<std::string>());
+			}
+		}
+		if (p.max_fallbacks > 0 && p.models.size() < 2)
+			return (*err = "max_fallbacks needs at least two models", false);
+		if (pj.contains("require_structured_output"))
+		{
+			if (!pj["require_structured_output"].is_boolean())
+				return (*err = "require_structured_output must be true or "
+					"false", false);
+			p.require_structured_output
+				= pj["require_structured_output"].get<bool>();
+		}
 		cfg.profiles.push_back(p);
 	}
 	cfg.default_profile = j.value("default_profile", std::string("default"));
@@ -820,6 +856,13 @@ json	membrane_workload_config_to_json(const s_membrane_workload_config &cfg)
 			{"max_tokens_cap", p.max_tokens_cap},
 			{"default_deadline_ms", p.default_deadline_ms}};
 
+		if (!p.models.empty())
+			o["models"] = p.models;
+		if (p.max_fallbacks > 0)
+			o["max_fallbacks"] = p.max_fallbacks;
+		if (p.require_structured_output)
+			o["require_structured_output"] = true;
+
 		if (!p.description.empty())
 			o["description"] = p.description;
 		profiles.push_back(o);
@@ -829,4 +872,55 @@ json	membrane_workload_config_to_json(const s_membrane_workload_config &cfg)
 			{"profile", c.profile}});
 	return (json{{"default_profile", cfg.default_profile},
 		{"profiles", profiles}, {"clients", clients}});
+}
+
+/* ---------------- routing (R1) ---------------- */
+
+s_membrane_route_choice	membrane_route_select(
+		const std::vector<s_membrane_route_candidate> &cands,
+		uint64_t need_ctx, const s_membrane_budget &budget,
+		uint64_t host_headroom, uint64_t device_headroom)
+{
+	s_membrane_route_choice	out;
+
+	out.candidates = json::array();
+	for (size_t i = 0; i < cands.size(); i++)
+	{
+		const auto	&c = cands[i];
+		std::string	why;
+
+		if (out.index >= 0)
+			why = "not considered: an earlier candidate was chosen";
+		else if (c.excluded)
+			why = c.excluded_reason.empty() ? "failed earlier in this request"
+				: c.excluded_reason;
+		else if (!c.installed)
+			why = "not installed";
+		else if (need_ctx > 0 && c.max_context > 0 && need_ctx > c.max_context)
+			why = "context too small (" + std::to_string(c.max_context)
+				+ " < " + std::to_string(need_ctx) + " tokens needed)";
+		else if (!c.loaded && budget.any_memory_limit() && !c.size_known)
+			why = "size unknown and a memory budget is set";
+		else if (!c.loaded && budget.max_host_ram_bytes > 0
+			&& c.host_bytes > host_headroom)
+			why = "does not fit the RAM budget headroom ("
+				+ membrane_format_size(c.host_bytes) + " > "
+				+ membrane_format_size(host_headroom) + ")";
+		else if (!c.loaded && budget.max_device_memory_bytes > 0
+			&& c.device_bytes > device_headroom)
+			why = "does not fit the VRAM budget headroom ("
+				+ membrane_format_size(c.device_bytes) + " > "
+				+ membrane_format_size(device_headroom) + ")";
+		bool	ok = why.empty() && out.index < 0;
+
+		if (ok)
+		{
+			out.index = (int)i;
+			why = c.loaded ? "first eligible candidate (already loaded)"
+				: "first eligible candidate";
+		}
+		out.candidates.push_back({{"model", c.name}, {"eligible", ok},
+			{"reason", why}});
+	}
+	return (out);
 }

@@ -24,6 +24,7 @@ Sizes accept `B`, `KB`/`MB`/`GB`/`TB` (powers of 1000) and
 | `reserved_device_memory` | `--keep-free-vram` | same for VRAM |
 | `max_concurrent_requests` | `--concurrency` | at most N requests generate at once (never above the server's own limit, default 2) |
 | `context_limit` | `--context` | largest context a model is loaded with |
+| `defer_background_below_free_vram` | `--defer-background-vram` | background work (priority < 50) waits while the NVIDIA driver reports less free VRAM than this ([model-routing.md](model-routing.md#cooperative-gpu-use-background-work-waits-for-a-busy-gpu)) |
 
 Pass `none` to drop one setting. The file is `budget.json` in MEMBRANE's
 config directory; a running server picks up changes within a second.

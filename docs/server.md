@@ -102,7 +102,15 @@ implemented this phase.
 |---|---|
 | `Authorization: Bearer <key>` | a key created with `membrane profile add-client` selects that client's profile. Any other value (OpenAI SDKs always send one) is treated as anonymous, as in v1.2. |
 | `X-Membrane-Profile: NAME` | run under NAME. Allowed only if NAME's priority is not higher than the caller's own profile; otherwise `403 PROFILE_NOT_ALLOWED`. |
-| `X-Membrane-Deadline-Ms: N` | give up N ms (1–3600000) from now: `503 DEADLINE_EXCEEDED` if still queued, or generation is stopped at the next token. |
+| `X-Membrane-Deadline-Ms: N` | give up N ms (1–3600000) from now: `503 DEADLINE_EXCEEDED` if still queued, or generation is stopped at the next token. With `"model": "auto"` and fallback, one deadline covers all attempts. |
+
+`"model": "auto"` routes to the first eligible candidate of the caller's
+profile and answers with an `X-Membrane-Model` header and
+`membrane.routing` (or `error.routing`): every candidate with the reason it
+was or was not used, and every attempt. See [model-routing.md](model-routing.md).
+`GET /membrane/v1/workloads` also reports `gpu_policy` (the background
+deferral rule, whether NVML free VRAM is available, and whether it is
+deferring now).
 
 Every response carries `X-Membrane-Profile` (the profile actually used),
 and non-streaming responses add `membrane.admission`: profile, why that
@@ -573,6 +581,9 @@ SSE `data: {"error": {...}}` event — see "Streaming" above.
 | 503 | `DEADLINE_EXCEEDED` | `X-Membrane-Deadline-Ms` passed while queued, while waiting for budget headroom, or during generation (v1.3) |
 | 503 | `WORKLOAD_CONFIG_INVALID` | `budget.json` or `workloads.json` exists but is invalid; requests are refused rather than run without the intended limits (v1.3) |
 | 503 | `SERVER_SHUTTING_DOWN` | the server stopped while the request was queued (v1.3) |
+| 400 | `NO_MODEL_CANDIDATES` | `"model": "auto"` but the caller's profile lists no candidate models (v1.3) |
+| 503 | `NO_ELIGIBLE_MODEL` | `"model": "auto"` and no candidate is installed, large enough or within the budget; `error.routing.candidates` says why for each (v1.3) |
+| 400 | `OUTPUT_CONTRACT_REQUIRED` | the caller's profile requires `response_format` (json_object or json_schema) and the request has none (v1.3) |
 | 500 | `GRAMMAR_COMPILE_FAILED` | the generated grammar could not be loaded (v1.3; indicates a MEMBRANE bug, never a silent unconstrained run) |
 | 500 | `STRUCTURED_OUTPUT_INVALID` | a complete constrained output failed the independent post-generation check, e.g. a duplicate key in `json_object` mode (v1.3) |
 | 400 | `CTX_TOO_SMALL_FOR_PROMPT` | the prompt is far larger (raw byte length, a cheap pre-tokenization check) than the model's own real maximum context — rejected before an expensive real tokenization attempt (PR D8, Section 15: a real, disclosed PR D7 finding that an extremely oversized prompt could make the server unresponsive for minutes on a memory-constrained host, root-caused and fixed this phase) |

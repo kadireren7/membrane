@@ -400,8 +400,104 @@ static void	test_scheduler_global_capacity(void)
 	TEST_ASSERT(s.snapshot()["running"] == 0, "all released");
 }
 
+/* ---------------- Milestone R ---------------- */
+
+static s_membrane_route_candidate	rc(const char *name, bool inst,
+										uint64_t ctx, uint64_t bytes)
+{
+	s_membrane_route_candidate	c;
+
+	c.name = name;
+	c.installed = inst;
+	c.max_context = ctx;
+	c.size_known = bytes > 0;
+	c.host_bytes = bytes;
+	return (c);
+}
+
+static void	test_route_select(void)
+{
+	s_membrane_budget	none;
+	s_membrane_budget	ram;
+
+	ram.max_host_ram_bytes = 2000;
+	std::vector<s_membrane_route_candidate>	c = {rc("a", false, 0, 100),
+		rc("b", true, 512, 100), rc("c", true, 8192, 5000),
+		rc("d", true, 8192, 1000)};
+
+	/* Not installed, then too little context, then the first that fits. */
+	s_membrane_route_choice	r = membrane_route_select(c, 1000, none, 0, 0);
+
+	TEST_ASSERT(r.index == 2, "no budget: c is the first eligible");
+	TEST_ASSERT(r.candidates[0]["reason"] == "not installed", "a: reason");
+	TEST_ASSERT(r.candidates[1]["reason"].get<std::string>().find("context")
+		!= std::string::npos, "b: context reason");
+	TEST_ASSERT(r.candidates[3]["eligible"] == false, "only one is chosen");
+	r = membrane_route_select(c, 1000, ram, 2000, 0);
+	TEST_ASSERT(r.index == 3, "RAM budget: c does not fit, d does");
+	/* Deterministic: same input, same answer. */
+	TEST_ASSERT(membrane_route_select(c, 1000, ram, 2000, 0).candidates
+		== r.candidates, "deterministic");
+	/* An already loaded model needs no new headroom. */
+	c[2].loaded = true;
+	TEST_ASSERT(membrane_route_select(c, 1000, ram, 10, 0).index == 2,
+		"a loaded candidate is not re-charged for its weights");
+	/* Excluded after a failure in this request. */
+	c[2].excluded = true;
+	c[2].excluded_reason = "failed in this request: MODEL_LOAD_FAILED";
+	r = membrane_route_select(c, 1000, ram, 2000, 0);
+	TEST_ASSERT(r.index == 3 && r.candidates[2]["reason"]
+		== "failed in this request: MODEL_LOAD_FAILED", "excluded skipped");
+	/* Unknown size with a memory budget: not chosen on a guess. */
+	std::vector<s_membrane_route_candidate>	u = {rc("x", true, 0, 0)};
+
+	TEST_ASSERT(membrane_route_select(u, 0, ram, 2000, 0).index == -1,
+		"unknown size refused under a budget");
+	TEST_ASSERT(membrane_route_select(u, 0, none, 0, 0).index == 0,
+		"unknown size fine without a budget");
+	TEST_ASSERT(membrane_route_select({}, 0, none, 0, 0).index == -1,
+		"no candidates");
+}
+
+static void	test_profile_routing_config(void)
+{
+	s_membrane_workload_config	cfg;
+	std::string					err;
+	json						ok = json::parse(R"({"profiles": [{"name":
+		"tr", "priority": 20, "models": ["big", "small"], "max_fallbacks": 1,
+		"require_structured_output": true}]})");
+
+	TEST_ASSERT(membrane_workload_config_from_json(ok, &cfg, &err), err.c_str());
+	const s_membrane_profile	*p = membrane_find_profile(cfg, "tr");
+
+	TEST_ASSERT(p != nullptr && p->models.size() == 2 && p->max_fallbacks == 1
+		&& p->require_structured_output, "routing fields parsed");
+	TEST_ASSERT(membrane_workload_config_to_json(cfg)["profiles"][0]["models"]
+		.size() == 2, "routing fields saved");
+	const char	*bad[] = {
+		R"({"profiles": [{"name": "t", "models": ["a"], "max_fallbacks": 1}]})",
+		R"({"profiles": [{"name": "t", "models": ["a", "a"]}]})",
+		R"({"profiles": [{"name": "t", "models": ["auto"]}]})",
+		R"({"profiles": [{"name": "t", "models": "a"}]})",
+		R"({"profiles": [{"name": "t", "models": ["a","b"], "max_fallbacks": 4}]})",
+		R"({"profiles": [{"name": "t", "require_structured_output": 1}]})"};
+
+	for (const char *b : bad)
+		TEST_ASSERT(!membrane_workload_config_from_json(json::parse(b), &cfg,
+			&err), b);
+
+	s_membrane_budget	bb;
+
+	TEST_ASSERT(membrane_budget_from_json(json::parse(
+		R"({"defer_background_below_free_vram": "2GB"})"), &bb, &err)
+		&& bb.defer_background_below_free_vram_bytes == 2000000000ULL,
+		"GPU deferral threshold parsed");
+}
+
 int	main(void)
 {
+	test_route_select();
+	test_profile_routing_config();
 	test_sizes();
 	test_budget_json();
 	test_ledger_boundaries();

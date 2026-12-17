@@ -124,6 +124,10 @@ static void	print_budget_human(const s_membrane_budget &b, bool present,
 			printf("  At once %d request(s)\n", b.max_concurrent_requests);
 		if (b.context_limit)
 			printf("  Context %d tokens max\n", b.context_limit);
+		if (b.defer_background_below_free_vram_bytes)
+			printf("  GPU     background work waits while free VRAM < %s "
+				"(NVIDIA driver)\n", membrane_format_size(
+					b.defer_background_below_free_vram_bytes).c_str());
 	}
 	printf("  %s\n", paint(MEMBRANE_UI_DIM, "An admission limit on MEMBRANE's "
 		"own estimated usage, not an operating-system memory limit.").c_str());
@@ -215,7 +219,8 @@ static int	budget_cmd(const std::vector<std::string> &args, bool want_json)
 	if (sub != "set")
 		return (fail(want_json, "CLI_ERROR", "usage: membrane budget "
 			"[status] | set [--ram SIZE] [--vram SIZE] [--keep-free-ram SIZE] "
-			"[--keep-free-vram SIZE] [--concurrency N] [--context N] | clear"));
+			"[--keep-free-vram SIZE] [--concurrency N] [--context N] "
+			"[--defer-background-vram SIZE] | clear"));
 	json	out = json::object();
 	static const struct { const char *flag; const char *key; bool size; }
 		map[] = {{"--ram", "max_host_ram", true},
@@ -223,7 +228,9 @@ static int	budget_cmd(const std::vector<std::string> &args, bool want_json)
 			{"--keep-free-ram", "reserved_host_ram", true},
 			{"--keep-free-vram", "reserved_device_memory", true},
 			{"--concurrency", "max_concurrent_requests", false},
-			{"--context", "context_limit", false}};
+			{"--context", "context_limit", false},
+			{"--defer-background-vram", "defer_background_below_free_vram",
+				true}};
 
 	if (present)
 	{
@@ -238,11 +245,14 @@ static int	budget_cmd(const std::vector<std::string> &args, bool want_json)
 			out["max_concurrent_requests"] = b.max_concurrent_requests;
 		if (b.context_limit)
 			out["context_limit"] = b.context_limit;
+		if (b.defer_background_below_free_vram_bytes)
+			out["defer_background_below_free_vram"]
+				= b.defer_background_below_free_vram_bytes;
 	}
 	if (args.size() < 3)
 		return (fail(want_json, "CLI_ERROR", "membrane budget set needs at "
 			"least one of --ram, --vram, --keep-free-ram, --keep-free-vram, "
-			"--concurrency, --context"));
+			"--concurrency, --context, --defer-background-vram"));
 	for (size_t i = 1; i < args.size(); ++i)
 	{
 		bool	known = false;
@@ -298,6 +308,9 @@ static int	budget_cmd(const std::vector<std::string> &args, bool want_json)
 		store["max_concurrent_requests"] = nb.max_concurrent_requests;
 	if (nb.context_limit)
 		store["context_limit"] = nb.context_limit;
+	if (nb.defer_background_below_free_vram_bytes)
+		store["defer_background_below_free_vram"]
+			= nb.defer_background_below_free_vram_bytes;
 	if (!save_json(path, store, &err))
 		return (fail(want_json, "IO_ERROR", err));
 	if (want_json)
@@ -346,6 +359,8 @@ static json	profile_json(const s_membrane_profile &p)
 		{"max_concurrency", p.max_concurrency}, {"queue_limit", p.queue_limit},
 		{"max_tokens_cap", p.max_tokens_cap},
 		{"default_deadline_ms", p.default_deadline_ms},
+		{"models", p.models}, {"max_fallbacks", p.max_fallbacks},
+		{"require_structured_output", p.require_structured_output},
 		{"builtin", p.builtin}, {"description", p.description}});
 }
 
@@ -358,7 +373,8 @@ static int	profile_cmd(const std::vector<std::string> &args, bool want_json)
 	std::string					sub = args.empty() ? "list" : args[0];
 	static const char			*usage = "usage: membrane profile [list] | "
 		"show NAME | use NAME | add NAME [--priority N] [--concurrency N] "
-		"[--queue N] [--max-tokens N] [--deadline-ms N] | remove NAME | "
+		"[--queue N] [--max-tokens N] [--deadline-ms N] [--models A,B] "
+		"[--fallbacks N] [--require-json] | remove NAME | "
 		"add-client CLIENT --profile NAME | remove-client CLIENT";
 
 	if (!membrane_workload_config_load(path, &cfg, &present, &err))
@@ -442,6 +458,19 @@ static int	profile_cmd(const std::vector<std::string> &args, bool want_json)
 			p->default_deadline_ms
 				? (std::to_string(p->default_deadline_ms) + " ms").c_str()
 				: "none");
+		if (!p->models.empty())
+		{
+			std::string	ms;
+
+			for (const auto &m : p->models)
+				ms += (ms.empty() ? "" : " > ") + m;
+			printf("  \"model\": \"auto\" tries %s; fallback %s\n", ms.c_str(),
+				p->max_fallbacks ? ("up to " + std::to_string(p->max_fallbacks)
+					+ " other model(s), non-streaming only").c_str() : "off");
+		}
+		if (p->require_structured_output)
+			printf("  every request must set response_format (json_object or "
+				"json_schema)\n");
 		printf("  clients: %s\n", cl.empty() ? "none" : cl.dump().c_str());
 		return (0);
 	}
@@ -466,7 +495,32 @@ static int	profile_cmd(const std::vector<std::string> &args, bool want_json)
 			int			*field = NULL;
 			const std::string	&a = args[i];
 
+			if (a == "--require-json")
+			{
+				p.require_structured_output = true;
+				continue ;
+			}
+			if (a == "--models" && i + 1 < args.size())
+			{
+				std::string	list = args[++i];
+				size_t		start = 0;
+
+				while (start <= list.size())
+				{
+					size_t	c = list.find(',', start);
+					std::string	m = list.substr(start, c == std::string::npos
+						? std::string::npos : c - start);
+
+					if (!m.empty())
+						p.models.push_back(m);
+					if (c == std::string::npos)
+						break ;
+					start = c + 1;
+				}
+				continue ;
+			}
 			if (a == "--priority") field = &p.priority;
+			else if (a == "--fallbacks") field = &p.max_fallbacks;
 			else if (a == "--concurrency") field = &p.max_concurrency;
 			else if (a == "--queue") field = &p.queue_limit;
 			else if (a == "--max-tokens") field = &p.max_tokens_cap;

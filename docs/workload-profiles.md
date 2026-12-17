@@ -15,6 +15,10 @@ membrane profile use background        # what clients without a key get
 membrane workloads                     # what the server is doing now
 ```
 
+A profile can also list candidate models for `"model": "auto"`, allow a
+bounded fallback and require a JSON output contract (`--models`,
+`--fallbacks`, `--require-json`): see [model-routing.md](model-routing.md).
+
 ## Built-in profiles
 
 | Profile | Priority | At once | Queue | Max tokens | For |

@@ -40,6 +40,10 @@ struct	s_membrane_budget
 	uint64_t	reserved_device_memory_bytes = 0;
 	int			max_concurrent_requests = 0;
 	int			context_limit = 0;
+	/* v1.3 (Milestone R4): while the GPU's measured free memory (NVIDIA,
+	 * NVML, system-wide) is below this, requests of profiles with a
+	 * priority below 50 wait. 0 = off. Not a VRAM limit. */
+	uint64_t	defer_background_below_free_vram_bytes = 0;
 
 	bool	any_memory_limit(void) const
 	{
@@ -158,7 +162,44 @@ struct	s_membrane_profile
 	int			max_tokens_cap = 0;		/* 0 = no cap */
 	int			default_deadline_ms = 0;	/* 0 = none */
 	bool		builtin = false;
+	/* v1.3 (Milestone R): routing for requests with "model": "auto". */
+	std::vector<std::string>	models;		/* ordered candidates */
+	int			max_fallbacks = 0;		/* 0 = no fallback (default) */
+	bool		require_structured_output = false;	/* R3 */
 };
+
+/* ---------------- routing (R1/R2) ---------------- */
+
+/* What the server knows about one candidate when routing. Estimates are
+ * the same ones admission uses; nothing is downloaded or loaded here. */
+struct	s_membrane_route_candidate
+{
+	std::string	name;
+	bool		installed = false;
+	bool		loaded = false;			/* resident right now */
+	uint64_t	max_context = 0;		/* 0 = unknown */
+	bool		size_known = false;
+	uint64_t	host_bytes = 0;			/* estimate if it had to be loaded */
+	uint64_t	device_bytes = 0;
+	bool		excluded = false;		/* already failed in this request */
+	std::string	excluded_reason;
+};
+
+struct	s_membrane_route_choice
+{
+	int				index = -1;			/* -1 = none eligible */
+	nlohmann::json	candidates;			/* [{model, eligible, reason}] */
+};
+
+/* Deterministic: the FIRST candidate, in the profile's order, that is
+ * installed, not excluded, has enough context for `need_ctx` tokens (when
+ * both are known), and -- when it is not already loaded and a memory
+ * budget is set -- fits the given headroom. Order is the user's
+ * preference; nothing is ranked by guessed quality. */
+s_membrane_route_choice	membrane_route_select(
+		const std::vector<s_membrane_route_candidate> &cands,
+		uint64_t need_ctx, const s_membrane_budget &budget,
+		uint64_t host_headroom, uint64_t device_headroom);
 
 std::vector<s_membrane_profile>	membrane_builtin_profiles(void);
 

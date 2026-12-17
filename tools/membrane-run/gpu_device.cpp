@@ -229,6 +229,26 @@ bool	is_nvidia(const membrane_gpu_device_info_t &d)
 
 }	/* namespace */
 
+int	membrane_gpu_nvml_min_free(uint64_t *free_bytes, uint64_t *total_bytes)
+{
+	s_nvml_dev	devs[MEMBRANE_GPU_MAX_DEVICES];
+	size_t		n = nvml_query(devs, MEMBRANE_GPU_MAX_DEVICES);
+	uint64_t	f = UINT64_MAX;
+	uint64_t	t = 0;
+
+	for (size_t i = 0; i < n; i++)
+		if (devs[i].total > 0 && devs[i].free < f)
+		{
+			f = devs[i].free;
+			t = devs[i].total;
+		}
+	if (t == 0)
+		return (0);
+	*free_bytes = f;
+	*total_bytes = t;
+	return (1);
+}
+
 /* Lowers memory_free to NVML's system-wide figure for matching NVIDIA
  * devices; see MEMBRANE_GPU_FREE_SOURCE_NVML. */
 static void	refine_free_with_nvml(membrane_gpu_device_info_t *devs,

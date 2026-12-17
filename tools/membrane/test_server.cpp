@@ -989,6 +989,43 @@ static void	test_workload_identity_and_headers(const std::string &dir)
 	TEST_ASSERT(r["status"] == 404 && r["profile"] == "interactive",
 		"configured key selects its profile");
 
+	/* Milestone R: "model": "auto" without candidates, an output contract,
+	 * and candidates that are not installed. Routing happens before any
+	 * model load, so no model is needed. */
+	{
+		httplib::Client	cli("127.0.0.1", TEST_PORT);
+		json			auto_req = hi_request();
+
+		auto_req["model"] = "auto";
+		auto	r1 = cli.Post("/v1/chat/completions", auto_req.dump(),
+				"application/json");
+
+		TEST_ASSERT(r1 && r1->status == 400 && json::parse(r1->body)["error"]
+			["code"] == "NO_MODEL_CANDIDATES", "auto needs candidates");
+		write_file(dir + "/workloads.json", "{\"profiles\": [{\"name\": "
+			"\"routed\", \"priority\": 20, \"models\": [\"not-a-model\", "
+			"\"also-missing\"], \"max_fallbacks\": 1, "
+			"\"require_structured_output\": true}], \"clients\": [{\"name\": "
+			"\"t\", \"key_sha256\": \"" + membrane_sha256_hex("test-key-123", 12)
+			+ "\", \"profile\": \"interactive\"}]}");
+		std::this_thread::sleep_for(std::chrono::milliseconds(1100));
+		httplib::Headers	h = {{"X-Membrane-Profile", "routed"}};
+		auto	r2 = cli.Post("/v1/chat/completions", h, auto_req.dump(),
+				"application/json");
+
+		TEST_ASSERT(r2 && r2->status == 400 && json::parse(r2->body)["error"]
+			["code"] == "OUTPUT_CONTRACT_REQUIRED", "contract enforced");
+		auto_req["response_format"] = {{"type", "json_object"}};
+		auto	r3 = cli.Post("/v1/chat/completions", h, auto_req.dump(),
+				"application/json");
+		json	e3 = r3 ? json::parse(r3->body)["error"] : json();
+
+		TEST_ASSERT(r3 && r3->status == 503 && e3["code"] == "NO_ELIGIBLE_MODEL"
+			&& e3["routing"]["candidates"].size() == 2
+			&& e3["routing"]["candidates"][0]["reason"] == "not installed",
+			"no eligible candidate is explained, nothing is loaded");
+	}
+
 	/* An invalid budget file refuses requests rather than running without
 	 * the intended limits. */
 	write_file(dir + "/budget.json", "{ not json");

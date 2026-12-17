@@ -2483,6 +2483,48 @@ static void	stream_release(std::shared_ptr<s_stream_request_state> state,
  * MEMBRANE_BUDGET_WAIT_MS). On refusal the HTTP error is sent here and
  * false is returned; a client that went away gets nothing.
  */
+/* v1.3 (Milestone R4): cooperative GPU policy. Background work (priority
+ * below 50) waits while the NVIDIA driver reports less free VRAM than the
+ * budget's defer_background_below_free_vram. Read through NVML at most
+ * once a second. No NVML (no NVIDIA GPU or driver): the rule is inactive
+ * and says so in `membrane workloads`; it is never guessed. */
+static bool	nvml_free_cached(uint64_t *free_b, uint64_t *total_b)
+{
+	static std::mutex	mtx;
+	static int64_t		at = -100000;
+	static int			ok = 0;
+	static uint64_t		f = 0;
+	static uint64_t		t = 0;
+	std::lock_guard<std::mutex>	g(mtx);
+
+	if (steady_ms() - at >= 1000)
+	{
+		at = steady_ms();
+		ok = membrane_gpu_nvml_min_free(&f, &t);
+	}
+	*free_b = f;
+	*total_b = t;
+	return (ok != 0);
+}
+
+static bool	gpu_busy_for(const std::string &profile, std::string *why)
+{
+	s_workload_policy			pol = current_workload_policy();
+	const s_membrane_profile	*p = membrane_find_profile(pol.cfg, profile);
+	uint64_t					thr
+			= pol.budget.defer_background_below_free_vram_bytes;
+	uint64_t					f = 0;
+	uint64_t					t = 0;
+
+	if (!pol.ok || thr == 0 || p == NULL || p->priority >= 50
+		|| !nvml_free_cached(&f, &t) || f >= thr)
+		return (false);
+	*why = "GPU busy: " + membrane_format_size(f) + " free < "
+		+ membrane_format_size(thr) + " (NVIDIA driver, system-wide); "
+		"background work waits";
+	return (true);
+}
+
 static bool	admit_workload(s_membrane_server_model_state *st,
 				const httplib::Request &req, httplib::Response &res,
 				const s_membrane_identity &ident, int64_t deadline_abs,
@@ -2492,6 +2534,7 @@ static bool	admit_workload(s_membrane_server_model_state *st,
 	const int64_t				wait_end = deadline_abs > 0 ? deadline_abs
 			: t0 + MEMBRANE_BUDGET_WAIT_MS;
 	s_membrane_budget_decision	d;
+	bool						gpu_deferred = false;
 	auto						refuse = [&](int status, const char *code,
 			const char *outcome, const std::string &why)
 	{
@@ -2526,6 +2569,26 @@ static bool	admit_workload(s_membrane_server_model_state *st,
 		out->sched.bind(&st->scheduler, ident.profile);
 
 		std::string	id;
+		std::string	gpu_why;
+
+		if (gpu_busy_for(ident.profile, &gpu_why))
+		{
+			out->sched.reset();
+			if (!gpu_deferred)
+				log_decision({{"profile", ident.profile},
+					{"outcome", "deferred"}, {"reason", gpu_why},
+					{"waited_ms", steady_ms() - t0}});
+			gpu_deferred = true;
+			if (steady_ms() >= wait_end)
+				return (refuse(503, "DEADLINE_EXCEEDED", "rejected_deadline",
+					"waited " + std::to_string(steady_ms() - t0) + " ms: "
+					+ gpu_why));
+			if (req.is_connection_closed())
+				return (refuse(0, "", "cancelled", "client disconnected while "
+					"deferred"));
+			std::this_thread::sleep_for(std::chrono::milliseconds(250));
+			continue ;
+		}
 
 		d = server_ledger().try_reserve_request(ident.profile, est, &id);
 		if (d.outcome == membrane_admission_t::ADMITTED)
@@ -2587,6 +2650,8 @@ static void	handle_workloads(s_membrane_server_model_state *st,
 			{"queue_limit", p.queue_limit},
 			{"max_tokens_cap", p.max_tokens_cap},
 			{"default_deadline_ms", p.default_deadline_ms},
+			{"models", p.models}, {"max_fallbacks", p.max_fallbacks},
+			{"require_structured_output", p.require_structured_output},
 			{"builtin", p.builtin}, {"description", p.description}});
 	for (const auto &c : pol.cfg.clients)
 		clients.push_back({{"name", c.name}, {"profile", c.profile}});
@@ -2615,6 +2680,21 @@ static void	handle_workloads(s_membrane_server_model_state *st,
 		{"profiles", profiles}, {"clients", clients},
 		{"recent_decisions", decisions}};
 
+	{
+		uint64_t	f = 0;
+		uint64_t	t = 0;
+		uint64_t	thr = pol.budget.defer_background_below_free_vram_bytes;
+		bool		have = thr > 0 && nvml_free_cached(&f, &t);
+
+		j["gpu_policy"] = {{"defer_background_below_free_vram_bytes",
+			thr ? json(thr) : json(nullptr)},
+			{"active", have}, {"source", have ? json("NVIDIA driver (NVML), "
+				"system-wide") : json(nullptr)},
+			{"free_vram_bytes", have ? json(f) : json(nullptr)},
+			{"deferring_background", have && f < thr},
+			{"note", thr == 0 ? "off" : have ? "measured" : "inactive: no "
+				"NVIDIA driver to read free VRAM from"}};
+	}
 	res.set_content(j.dump(), "application/json");
 }
 
@@ -2706,6 +2786,19 @@ static void	handle_chat_completions(s_membrane_server_model_state *st,
 	const s_membrane_profile	*prof = membrane_find_profile(pol.cfg,
 			ident.profile);
 
+	/* v1.3 (Milestone R3): a profile may require every request to carry a
+	 * grammar-enforced output contract; never added silently. */
+	if (prof != NULL && prof->require_structured_output
+		&& !(body.contains("response_format")
+			&& body["response_format"].is_object()
+			&& body["response_format"].value("type", std::string("text"))
+				!= "text"))
+	{
+		send_json_error(res, 400, "OUTPUT_CONTRACT_REQUIRED", "workload "
+			"profile '" + ident.profile + "' requires a response_format of "
+			"type json_object or json_schema");
+		return ;
+	}
 	{
 		std::string	dl = req.get_header_value("X-Membrane-Deadline-Ms");
 		long long	ms = prof != NULL ? prof->default_deadline_ms : 0;
@@ -3376,6 +3469,249 @@ static void	membrane_server_log_callback(enum ggml_log_level level,
 		fputs(text, stderr);
 }
 
+/* ---------------- v1.3 (Milestone R): routing and fallback ----------------
+ *
+ * Engages only for "model": "auto". The caller's profile lists candidate
+ * models in preference order; the first eligible one is used
+ * (membrane_route_select). If the profile allows fallback (max_fallbacks,
+ * non-streaming only), a failure that is specific to the chosen model --
+ * it could not be loaded, did not fit, had no usable chat template or
+ * context, or produced structurally invalid output -- moves on to the next
+ * eligible candidate, within the same deadline. Never a cloud model, never
+ * a download, never more than 1 + max_fallbacks attempts. Each attempt runs
+ * through the normal handler, so every admission, budget and safety rule
+ * applies unchanged. */
+static bool	model_is_resident(s_membrane_server_model_state *st,
+				const std::string &name)
+{
+	s_model_slot	*hit = NULL;
+
+	{
+		std::lock_guard<std::mutex>	rlock(st->residency_mtx);
+
+		for (auto &s : st->slots)
+			if (s.claimed_name == name)
+			{
+				hit = &s;
+				break ;
+			}
+	}
+	if (hit == NULL)
+		return (false);
+	std::lock_guard<std::mutex>	slock(hit->mtx);
+
+	return (hit->model_loaded && hit->loaded_name == name);
+}
+
+static bool	fallback_eligible(const std::string &code)
+{
+	static const char	*codes[] = {"MODEL_LOAD_FAILED",
+		"RESOURCE_BUDGET_EXCEEDED", "NO_FEASIBLE_CONTEXT",
+		"CTX_TOO_SMALL_FOR_PROMPT", "MODEL_NOT_FOUND",
+		"CHAT_TEMPLATE_UNAVAILABLE", "CHAT_TEMPLATE_FAILED",
+		"RESIDENCY_EXHAUSTED", "STRUCTURED_OUTPUT_INVALID"};
+
+	for (const char *c : codes)
+		if (code == c)
+			return (true);
+	return (false);
+}
+
+static void	copy_response(const httplib::Response &from, httplib::Response &to,
+				const std::string &body)
+{
+	for (const auto &h : from.headers)
+		if (h.first != "Content-Type" && h.first != "Content-Length")
+			to.set_header(h.first, h.second);
+	/* A handler that succeeded leaves status unset (-1); httplib turns
+	 * that into 200 only after the outermost handler returns. */
+	to.status = from.status > 0 ? from.status : 200;
+	to.set_content(body, "application/json");
+}
+
+static void	handle_chat_routed(s_membrane_server_model_state *st,
+				const httplib::Request &req, httplib::Response &res)
+{
+	json	body = json::parse(req.body, nullptr, false);
+
+	if (body.is_discarded() || !body.is_object() || !body.contains("model")
+		|| !body["model"].is_string() || body["model"] != "auto")
+		return (handle_chat_completions(st, req, res));
+
+	s_workload_policy	pol = current_workload_policy();
+	s_membrane_identity	ident;
+	std::string			ierr;
+
+	/* Invalid config or identity: the normal handler reports it. */
+	if (!pol.ok || !membrane_resolve_identity(pol.cfg, bearer_token(req),
+			req.get_header_value("X-Membrane-Profile"),
+			[](const std::string &k)
+			{ return (membrane_sha256_hex(k.data(), k.size())); },
+			&ident, &ierr))
+		return (handle_chat_completions(st, req, res));
+	const s_membrane_profile	*prof = membrane_find_profile(pol.cfg,
+			ident.profile);
+
+	if (prof == NULL || prof->models.empty())
+	{
+		send_json_error(res, 400, "NO_MODEL_CANDIDATES", "\"model\": \"auto\" "
+			"needs a workload profile that lists candidate models; profile '"
+			+ ident.profile + "' lists none (membrane profile add NAME "
+			"--models a,b)");
+		return ;
+	}
+	int64_t		total_ms = prof->default_deadline_ms;
+	std::string	dl = req.get_header_value("X-Membrane-Deadline-Ms");
+
+	if (!dl.empty())
+	{
+		char	*end = NULL;
+		long	v = strtol(dl.c_str(), &end, 10);
+
+		if (end == dl.c_str() || *end != '\0' || v < 1 || v > 3600000)
+			return (handle_chat_completions(st, req, res));
+		total_ms = v;
+	}
+	const bool		stream = body.value("stream", false) == true;
+	const int		max_attempts = 1 + (stream ? 0 : prof->max_fallbacks);
+	const int64_t	t0 = steady_ms();
+	int				max_tokens = body.value("max_tokens",
+			body.value("max_completion_tokens", 0));
+	membrane_registry_t	reg = refresh_and_snapshot_registry(st);
+	std::vector<s_membrane_route_candidate>	cands;
+
+	for (const auto &name : prof->models)
+	{
+		s_membrane_route_candidate			c;
+		const membrane_registry_entry_t	*e = membrane_registry_find(reg, name);
+		struct stat							sb;
+
+		c.name = name;
+		c.installed = e != NULL && stat(e->path.c_str(), &sb) == 0;
+		if (e != NULL)
+		{
+			c.max_context = e->model_max_context;
+			c.size_known = e->file_size_bytes > 0;
+			c.host_bytes = e->file_size_bytes;
+			c.device_bytes = pol.budget.max_device_memory_bytes > 0
+				? e->file_size_bytes : 0;
+		}
+		c.loaded = c.installed && model_is_resident(st, name);
+		cands.push_back(c);
+	}
+
+	json				attempts = json::array();
+	httplib::Response	last;
+	std::string			last_body;
+	json				last_choice;
+
+	for (int attempt = 0; attempt < max_attempts; attempt++)
+	{
+		uint64_t	hh = 0;
+		uint64_t	dd = 0;
+
+		server_ledger().totals(&hh, &dd);
+		s_membrane_route_choice	ch = membrane_route_select(cands,
+			max_tokens > 0 ? (uint64_t)max_tokens : 0, pol.budget,
+			budget_headroom(pol.budget.max_host_ram_bytes,
+				pol.budget.reserved_host_ram_bytes, hh),
+			budget_headroom(pol.budget.max_device_memory_bytes,
+				pol.budget.reserved_device_memory_bytes, dd));
+
+		last_choice = ch.candidates;
+		if (ch.index < 0)
+			break ;
+		const std::string	chosen = cands[(size_t)ch.index].name;
+		httplib::Request	rq = req;
+		json				b2 = body;
+
+		b2["model"] = chosen;
+		rq.body = b2.dump();
+		if (total_ms > 0)
+		{
+			int64_t	left = total_ms - (steady_ms() - t0);
+
+			if (left < 1)
+			{
+				send_json_error(res, 503, "DEADLINE_EXCEEDED", "the request's "
+					"deadline passed while trying fallback models");
+				return ;
+			}
+			rq.headers.erase("X-Membrane-Deadline-Ms");
+			rq.headers.emplace("X-Membrane-Deadline-Ms", std::to_string(left));
+		}
+		if (stream)
+		{
+			/* Streaming: the first eligible candidate only (bytes may
+			 * already be on the wire when a failure happens). */
+			res.set_header("X-Membrane-Model", chosen);
+			return (handle_chat_completions(st, rq, res));
+		}
+		httplib::Response	r2;
+
+		handle_chat_completions(st, rq, r2);
+		if (r2.status <= 0)
+			r2.status = 200;
+		json	out = json::parse(r2.body, nullptr, false);
+		std::string	code;
+
+		if (!out.is_discarded() && out.contains("error")
+			&& out["error"].is_object())
+			code = out["error"].value("code", std::string());
+		attempts.push_back({{"model", chosen}, {"status", r2.status},
+			{"error_code", code.empty() ? json(nullptr) : json(code)}});
+		if (r2.status == 200 || !fallback_eligible(code)
+			|| req.is_connection_closed())
+		{
+			if (!out.is_discarded() && out.is_object())
+			{
+				json	routing = {{"requested", "auto"},
+					{"profile", ident.profile}, {"selected", chosen},
+					{"candidates", ch.candidates}, {"attempts", attempts},
+					{"fallback", attempt > 0}};
+
+				if (r2.status == 200)
+					out["membrane"]["routing"] = routing;
+				else
+					out["error"]["routing"] = routing;
+			}
+			res.set_header("X-Membrane-Model", chosen);
+			copy_response(r2, res, out.is_discarded() ? r2.body : out.dump());
+			log_decision({{"profile", ident.profile},
+				{"outcome", r2.status == 200 ? "routed" : "route_failed"},
+				{"reason", "model '" + chosen + "'" + (attempt > 0
+					? " after " + std::to_string(attempt) + " fallback(s)"
+					: "")}, {"waited_ms", steady_ms() - t0}});
+			return ;
+		}
+		cands[(size_t)ch.index].excluded = true;
+		cands[(size_t)ch.index].excluded_reason = "failed in this request: "
+			+ code;
+		last = r2;
+		last_body = out.is_discarded() ? r2.body : out.dump();
+	}
+	if (!attempts.empty())
+	{
+		/* Fallback budget used up: return the last failure, explained. */
+		json	out = json::parse(last_body, nullptr, false);
+
+		if (!out.is_discarded() && out.is_object() && out.contains("error"))
+			out["error"]["routing"] = {{"requested", "auto"},
+				{"profile", ident.profile}, {"candidates", last_choice},
+				{"attempts", attempts}, {"fallback_exhausted", true}};
+		copy_response(last, res, out.is_discarded() ? last_body : out.dump());
+		return ;
+	}
+	json	err = {{"error", {{"code", "NO_ELIGIBLE_MODEL"}, {"message",
+		"none of profile '" + ident.profile + "''s candidate models can "
+		"serve this request right now; see error.routing.candidates"},
+		{"routing", {{"requested", "auto"}, {"profile", ident.profile},
+			{"candidates", last_choice}}}}}};
+
+	res.status = 503;
+	res.set_content(err.dump(), "application/json");
+}
+
 int	membrane_server_run(const membrane_server_options_t &opts)
 {
 	llama_log_set(membrane_server_log_callback, NULL);
@@ -3506,7 +3842,7 @@ int	membrane_server_run(const membrane_server_options_t &opts)
 		{ handle_status(&state, bind, port, rq, rs); });
 	svr.Post("/v1/chat/completions", [&](const httplib::Request &rq,
 			httplib::Response &rs)
-		{ handle_chat_completions(&state, rq, rs); });
+		{ handle_chat_routed(&state, rq, rs); });
 	svr.Post("/membrane/v1/models/activate", [&](const httplib::Request &rq,
 			httplib::Response &rs)
 		{ handle_activate_model(&state, rq, rs); });
