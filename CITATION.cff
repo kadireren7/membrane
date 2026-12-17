@@ -9,8 +9,8 @@ authors:
   - family-names: Altıntaş
     given-names: Kadir Eren
 repository-code: "https://github.com/kadireren7/membrane"
-version: "1.2.1"
-date-released: "2026-10-11"
+version: "1.3.0"
+date-released: "2026-12-17"
 license: Apache-2.0
 abstract: >-
   MEMBRANE is an open-source memory-intelligence and control layer for

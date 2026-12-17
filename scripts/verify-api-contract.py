@@ -226,11 +226,17 @@ def _c9():
 	return ok, f"shas={shas}"
 
 
-@check("live MEMBRANE_VERSION is v0.4.0 (bumped by PR C4)")
+@check("live MEMBRANE_VERSION is a release version and matches CITATION.cff")
 def _c10():
+	# Not pinned to one release (v1.3: one verifier, scripts/verify-release.py,
+	# owns release-specific checks); consistency is what this script needs.
 	text = (REPO_ROOT / "tools" / "membrane-run" / "product_cli.h").read_text()
 	m = re.search(r'#\s*define\s+MEMBRANE_VERSION\s+"([^"]+)"', text)
-	ok = m is not None and m.group(1) == "1.2.1"
+	cff = (Path(__file__).resolve().parent.parent / "CITATION.cff").read_text()
+	c = re.search(r'^version:\s*"([^"]+)"', cff, re.M)
+	ok = m is not None and c is not None \
+		and re.fullmatch(r"\d+\.\d+\.\d+", m.group(1)) is not None \
+		and m.group(1) == c.group(1)
 	return ok, f"MEMBRANE_VERSION={m.group(1) if m else '(not found)'}"
 
 

@@ -2698,6 +2698,25 @@ static void	handle_workloads(s_membrane_server_model_state *st,
 	res.set_content(j.dump(), "application/json");
 }
 
+
+/* v1.3 (Milestone R3): true (and the 400 sent) when the caller's profile
+ * requires a json_object/json_schema response_format and the request has
+ * none. Shared by the routed and the direct path. */
+static bool	reject_missing_output_contract(const s_membrane_profile *prof,
+				const std::string &profile_name, const json &body,
+				httplib::Response &res)
+{
+	if (prof == NULL || !prof->require_structured_output)
+		return (false);
+	if (body.contains("response_format") && body["response_format"].is_object()
+		&& body["response_format"].value("type", std::string("text")) != "text")
+		return (false);
+	send_json_error(res, 400, "OUTPUT_CONTRACT_REQUIRED", "workload profile '"
+		+ profile_name + "' requires a response_format of type json_object or "
+		"json_schema");
+	return (true);
+}
+
 static void	handle_chat_completions(s_membrane_server_model_state *st,
 				const httplib::Request &req, httplib::Response &res)
 {
@@ -2788,17 +2807,8 @@ static void	handle_chat_completions(s_membrane_server_model_state *st,
 
 	/* v1.3 (Milestone R3): a profile may require every request to carry a
 	 * grammar-enforced output contract; never added silently. */
-	if (prof != NULL && prof->require_structured_output
-		&& !(body.contains("response_format")
-			&& body["response_format"].is_object()
-			&& body["response_format"].value("type", std::string("text"))
-				!= "text"))
-	{
-		send_json_error(res, 400, "OUTPUT_CONTRACT_REQUIRED", "workload "
-			"profile '" + ident.profile + "' requires a response_format of "
-			"type json_object or json_schema");
+	if (reject_missing_output_contract(prof, ident.profile, body, res))
 		return ;
-	}
 	{
 		std::string	dl = req.get_header_value("X-Membrane-Deadline-Ms");
 		long long	ms = prof != NULL ? prof->default_deadline_ms : 0;
@@ -3560,6 +3570,9 @@ static void	handle_chat_routed(s_membrane_server_model_state *st,
 			"--models a,b)");
 		return ;
 	}
+	/* A request error is reported before any routing outcome. */
+	if (reject_missing_output_contract(prof, ident.profile, body, res))
+		return ;
 	int64_t		total_ms = prof->default_deadline_ms;
 	std::string	dl = req.get_header_value("X-Membrane-Deadline-Ms");
 

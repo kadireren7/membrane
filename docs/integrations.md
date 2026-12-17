@@ -11,26 +11,59 @@ your app  --HTTP (loopback)-->  membrane serve  -->  llama.cpp
 ```
 
 * Use any OpenAI-compatible SDK with `base_url = http://127.0.0.1:8642/v1` and
-  a placeholder API key. Streaming (`stream: true`), `stop` sequences and
-  switching `"model"` per request work -- see
+  a placeholder API key (or your MEMBRANE client key, below). Streaming,
+  `stop` sequences and switching `"model"` per request work. See
   [client-compatibility.md](client-compatibility.md) for exactly what was run.
-* Not supported, and rejected explicitly: tool calling and `response_format`
-  beyond plain text (no constrained-decoding path exists, and none is faked).
-* Build your task-specific behavior (prompts, output parsing, retries) in your
-  application, not in MEMBRANE.
+* **Structured output (v1.3):** `response_format` of type `json_object`, or
+  `json_schema` within a documented subset, is enforced token by token and
+  re-validated ([structured-output.md](structured-output.md)). Check
+  `GET /membrane/v1/capabilities` before sending it: MEMBRANE 1.2.x rejects
+  it with `400 UNSUPPORTED_RESPONSE_FORMAT`.
+* **Sampling (v1.3):** `temperature`, `top_p`, `top_k` and `seed` are used,
+  not ignored. Absent or `0` means greedy.
+* Not supported, and rejected explicitly: tool calling and embeddings.
+* Build your task-specific behavior in your application, not in MEMBRANE:
+  prompts, meaning checks (for example "the placeholders survived") and
+  retries.
+
+## Sharing MEMBRANE with other apps (v1.3)
+
+Give each app its own identity and profile, so MEMBRANE can queue it fairly
+and keep it within a budget:
+
+```bash
+membrane profile add-client my-indexer --profile background   # prints a key once
+membrane budget set --ram 6GB                                  # optional
+membrane workloads                                             # what is running and queued
+```
+
+The app sends the key as `Authorization: Bearer <key>`, and optionally
+`X-Membrane-Deadline-Ms`. Built-in profiles: `interactive`, `default`,
+`translation`, `background`, `batch`
+([workload-profiles.md](workload-profiles.md)). Expect `429
+WORKLOAD_QUEUE_FULL` (retry after `Retry-After`) and `503 DEADLINE_EXCEEDED`
+or `RESOURCE_BUDGET_EXCEEDED` (do not retry blindly) when sharing is tight.
 
 ## From a web page
 
-The server sets **no CORS headers** and listens on loopback with no
-authentication, so a browser page on another origin cannot call it. That is
-intentional. If browser access is ever added it must be an explicit opt-in
-with an origin allowlist and a token -- never a wildcard
-([security-model.md](security-model.md)). Today, put a small backend in
-between.
+The server sets **no CORS headers**, refuses foreign `Host` names and
+cross-site non-JSON posts, and listens on loopback. A page on another origin
+cannot call it, and that is intentional. Put a small backend in between that
+holds its own allowlist and credentials. The translation bridge below is an
+example.
 
-## Reference integrations
+## Reference integration: translate.js
 
-None is shipped or promised here. A third-party tool (for example a
-translation library) integrating with MEMBRANE is external work that targets
-the generic API above; it needs an agreed contract on the tool's side, not new
-MEMBRANE endpoints.
+[`kadireren7/membrane-translate-bridge`](https://github.com/kadireren7/membrane-translate-bridge)
+is a separate, small service that speaks translate.js's own translation
+protocol and calls MEMBRANE's generic API. All the translation-specific
+parts live in the bridge: prompts, languages, batching, cache, placeholder
+checks, browser authentication and origin allowlist. MEMBRANE has no
+translation code. With MEMBRANE v1.3 the bridge detects grammar-enforced
+JSON and uses it, and runs under the low-priority `translation` profile when
+given a client key. It is **not** an official translate.js integration; the
+translate.js maintainer has not yet validated it.
+
+A feasibility note on serving a dedicated translation model (translate100,
+an M2M100-family encoder–decoder) is in
+[design/translate100-feasibility.md](design/translate100-feasibility.md).

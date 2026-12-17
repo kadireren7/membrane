@@ -688,7 +688,7 @@ jobs:
       # llama/ggml compile cost for test_server.
       - name: Build (target-scoped)
         run: cmake --build build-server-tsan -j2 --target test_server
-          test_request_admission test_decode_concurrency
+          test_request_admission test_decode_concurrency test_workload_engine
 
       - name: Test
         run: |
@@ -701,7 +701,9 @@ jobs:
           # that has nothing to do with TSan -- confirmed as a real bug
           # this PR introduced and fixed in the same change, never left
           # for a later phase to trip over.
-          TSAN_FILTER='^test_server$|^test_request_admission$|^test_decode_concurrency$'
+          # v1.3: test_workload_engine runs the reservation ledger and the
+          # scheduler from 16-24 threads; it belongs under TSan too.
+          TSAN_FILTER='^test_server$|^test_request_admission$|^test_decode_concurrency$|^test_workload_engine$'
           if ! ctest --test-dir build-server-tsan --output-on-failure -R "$TSAN_FILTER"; then
             echo "Retrying under TSan with ASLR disabled (setarch -R)"
             setarch "$(uname -m)" -R ctest --test-dir build-server-tsan \
@@ -1189,7 +1191,11 @@ jobs:
   # release-v120-check, scripts/verify-release-v1.2.0.py, succeeds it.)
   # (v1.2.1 release prep: release-v120-check is retired the same way and
   # release-v121-check, scripts/verify-release-v1.2.1.py, succeeds it.)
-  release-v121-check:
+  # (v1.3: the per-release pattern ends. scripts/verify-release.py reads
+  # the version from product_cli.h and checks every release with the same
+  # rules, so a release no longer adds a script and a job. The versioned
+  # scripts stay in the repository as history.)
+  release-check:
     runs-on: ubuntu-latest
     permissions:
       contents: read
@@ -1198,8 +1204,8 @@ jobs:
         with:
           persist-credentials: false
           fetch-depth: 0
-      - name: Verify v1.2.1 release readiness
-        run: python3 scripts/verify-release-v1.2.1.py
+      - name: Verify release readiness for the declared version
+        run: python3 scripts/verify-release.py
 
   # Mega Phase D, PR D3: validates the committed real-CUDA-hardware
   # evidence (results/cuda-backend/validation.json) and a handful of

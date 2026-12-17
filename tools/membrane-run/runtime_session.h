@@ -69,9 +69,11 @@
  * parameter list exactly, so a caller can forward them verbatim. */
 typedef struct s_membrane_run_error
 {
-	bool						set;
-	int							exit_code;
-	char						reason_code[64];
+	/* Defaults so a caller that only reads `set` after a successful call
+	 * never reads an indeterminate value. */
+	bool						set = false;
+	int							exit_code = 0;
+	char						reason_code[64] = {};
 	std::string					human;
 	std::string					message;
 	std::string					suggestion;			/* empty = none */
