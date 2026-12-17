@@ -1270,7 +1270,11 @@ jobs:
   # level was actually achieved here -- never overclaimed to match this
   # job's own intent.
   macos-metal-smoke:
-    runs-on: macos-14
+    # Stability audit (2026-12): macos-14 hosted runners were retired by
+    # GitHub ("The configuration 'macos-14-arm64-us-default' is not
+    # supported") -- every run of this job was being cancelled before it
+    # started. macos-15 is the current Apple Silicon (arm64) image.
+    runs-on: macos-15
     permissions:
       contents: read
     steps:
