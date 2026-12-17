@@ -1164,6 +1164,7 @@ typedef struct s_real_apply_ctx
 											 * -- always written by
 											 * real_apply_fn on a
 											 * successful (ok=1) return */
+	const membrane_sampling_params_t	*sampling;	/* v1.3 */
 }	real_apply_ctx_t;
 
 /* Section 3: applies exactly ONE candidate. Reload policy (Section 10):
@@ -1285,7 +1286,7 @@ static int	real_apply_fn(const membrane_joint_candidate_t *c,
 			ctx->o->gen_tokens, kv_mode, ctx->ctx_size, ctx->o->verbose,
 			NULL, false, 0, &ctx->text, &ctx->tel, &ctx->gen_result, ctx->cb,
 			ctx->cb_ud, placement_arg, &failure_stage, ctx->cancel_flag,
-			&ctx->cancelled, ctx->render_special_tokens);
+			&ctx->cancelled, ctx->render_special_tokens, ctx->sampling);
 	if (!ok)
 	{
 		out->ok = 0;
@@ -1999,6 +2000,7 @@ bool	membrane_session_generate(membrane_model_session_t *session,
 		actx.cb_ud = req.token_cb_ud;
 		actx.cancel_flag = req.cancel_flag;
 		actx.render_special_tokens = !req.hide_control_tokens;
+		actx.sampling = req.sampling;
 		actx.gs = &session->gs;
 		session->gs.fallback_engaged = true;
 		out->fallback_engaged = true;
@@ -2054,7 +2056,7 @@ bool	membrane_session_generate(membrane_model_session_t *session,
 				effective_o.kv_mode, ctx_size, o.verbose, NULL, false, 0,
 				&out->text, &out->tel, &out->gen_result, req.token_cb,
 				req.token_cb_ud, placement_arg, NULL, req.cancel_flag,
-				&out->cancelled, !req.hide_control_tokens))
+				&out->cancelled, !req.hide_control_tokens, req.sampling))
 		{
 			membrane_set_err(&out->err, MEMBRANE_EXIT_RUNTIME_ERROR,
 				MEMBRANE_REASON_GENERATION_FAILED,

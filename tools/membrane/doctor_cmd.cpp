@@ -1,6 +1,7 @@
 #include "doctor_cmd.h"
 
 #include <algorithm>
+#include <cctype>
 #include <cerrno>
 #include <cstdio>
 #include <cstring>
@@ -27,6 +28,9 @@
 #include "adaptive_controller.h"
 #include "runtime_adapter.h"
 #include "membrane/dirent_compat.h"
+#ifdef _WIN32
+# include "membrane/windows_lean.h"
+#endif
 
 using json = nlohmann::json;
 
@@ -159,6 +163,10 @@ static std::string	path_lookup(const char *name)
 	return ("");
 }
 
+/* Comparable form of a path. Windows (v1.3 fix): the same file was
+ * reported as "a different binary" because one spelling used '/' and
+ * the other '\\' -- so resolve with GetFullPathNameA, use one
+ * separator and compare case-insensitively, as NTFS does by default. */
 static std::string	canonical(const std::string &p)
 {
 #ifndef _WIN32
@@ -166,8 +174,22 @@ static std::string	canonical(const std::string &p)
 
 	if (realpath(p.c_str(), buf) != NULL)
 		return (buf);
-#endif
 	return (p);
+#else
+	char		buf[4096];
+	DWORD		n;
+	std::string	out;
+
+	n = GetFullPathNameA(p.c_str(), sizeof(buf), buf, NULL);
+	out = (n > 0 && n < sizeof(buf)) ? std::string(buf, n) : p;
+	for (auto &ch : out)
+	{
+		if (ch == '/')
+			ch = '\\';
+		ch = (char)std::tolower((unsigned char)ch);
+	}
+	return (out);
+#endif
 }
 
 static std::string	time_label(time_t t)

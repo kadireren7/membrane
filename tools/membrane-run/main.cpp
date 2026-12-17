@@ -1,4 +1,5 @@
 #include <cctype>
+#include "membrane/cpu_baseline.h"
 #include <cstdint>
 #include <cstdio>
 #include <cstring>
@@ -2395,6 +2396,13 @@ static int	run_inspect_model_mode(const membrane_run_opts_t &o)
 
 int	main(int argc, char **argv)
 {
+	if (membrane_cpu_missing_feature() != NULL)
+	{
+		fprintf(stderr, "membrane-run: this package needs an x86-64 CPU "
+			"with AVX2, FMA and F16C (missing: %s).\n",
+			membrane_cpu_missing_feature());
+		return (MEMBRANE_EXIT_RUNTIME_ERROR);
+	}
 	membrane_run_opts_t			o;
 	int								rc;
 	llama_model						*model;

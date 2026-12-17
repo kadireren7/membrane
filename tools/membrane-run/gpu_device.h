@@ -30,6 +30,17 @@ enum e_membrane_gpu_device_type
 # define MEMBRANE_GPU_DEVICE_DESC_MAX	256
 # define MEMBRANE_GPU_MAX_DEVICES		16
 
+/* v1.3 (Milestone N3): memory_free provenance. BACKEND is ggml's own
+ * figure (Vulkan: VK_EXT_memory_budget, which on Windows was observed
+ * not to drop while another application held ~3.8 GB of an RTX 5060).
+ * NVML is the NVIDIA driver's system-wide figure, used whenever the
+ * driver library is present and the device matches by PCI bus id (or,
+ * failing that, is the only NVIDIA device on both sides); memory_free
+ * is then min(backend, NVML) -- never raised above the backend's
+ * figure. */
+# define MEMBRANE_GPU_FREE_SOURCE_BACKEND	0
+# define MEMBRANE_GPU_FREE_SOURCE_NVML		1
+
 typedef struct s_membrane_gpu_device_info
 {
 	char		name[MEMBRANE_GPU_DEVICE_NAME_MAX];
@@ -38,6 +49,8 @@ typedef struct s_membrane_gpu_device_info
 								 * registry name, e.g. "Vulkan" */
 	uint64_t	memory_free;
 	uint64_t	memory_total;
+	int			memory_free_source;	/* MEMBRANE_GPU_FREE_SOURCE_* (v1.3):
+									 * where memory_free came from */
 	int			type;			/* enum e_membrane_gpu_device_type */
 	void		*native_handle;	/* opaque ggml_backend_dev_t -- pass
 								 * back unmodified into

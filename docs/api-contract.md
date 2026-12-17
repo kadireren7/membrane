@@ -17,8 +17,8 @@ OpenAI SDKs and OpenAI-protocol clients to work against it (see
 `docs/client-compatibility.md`). It is not, and is not claimed to be, a
 complete reimplementation of OpenAI's API — `docs/server.md`'s own "Not
 implemented" section lists the concrete, disclosed gaps (no
-`/v1/completions`, no sampling beyond greedy decoding, no idle-model
-timeout). Bounded multi-model residency (up to
+`/v1/completions`, no tool calling, only a documented JSON Schema subset
+for `response_format`, no idle-model timeout). Bounded multi-model residency (up to
 `MEMBRANE_MAX_RESIDENT_MODELS`, default 2) shipped in Mega Phase E, PR
 E2 — see `docs/server.md`'s own "Multi-model residency" section; this
 is a real, current capability now, not a gap. This scope statement is itself a
@@ -81,7 +81,8 @@ rather than enumerated as a closed set, since the runtime's own set of
 reason codes is expected to grow independently of the HTTP contract.
 
 **Test coverage**: `INVALID_REQUEST`, `MODEL_NOT_FOUND`,
-`UNSUPPORTED_TOOL_CALLING`, `UNSUPPORTED_RESPONSE_FORMAT`, and
+`UNSUPPORTED_TOOL_CALLING`, `UNSUPPORTED_RESPONSE_FORMAT`,
+`UNSUPPORTED_SCHEMA`, `UNSUPPORTED_STREAMING_RESPONSE_FORMAT` and
 `SERVER_BUSY` are exercised by real, ctest-registered, CI-safe
 requests (`test_server.cpp`, no GGUF model needed). `CHAT_TEMPLATE_
 UNAVAILABLE`/`CHAT_TEMPLATE_FAILED`/`MODEL_LOAD_FAILED`/

@@ -87,13 +87,201 @@ int	membrane_gpu_preferred_index(const membrane_gpu_device_info_t *devices,
 	return (-1);
 }
 
+/* ---- v1.3 (Milestone N3): NVML system-wide free memory ----------- */
+
+#if defined(_WIN32)
+# include "membrane/windows_lean.h"
+#elif !defined(__APPLE__)
+# include <dlfcn.h>
+#endif
+
+namespace
+{
+
+typedef struct s_nvml_memory
+{
+	unsigned long long	total;
+	unsigned long long	free;
+	unsigned long long	used;
+}	nvml_memory_t;
+
+/* nvmlPciInfo_t as defined by nvml.h since NVML 10 (v3 accessor). */
+typedef struct s_nvml_pci_info
+{
+	char			bus_id_legacy[16];
+	unsigned int	domain;
+	unsigned int	bus;
+	unsigned int	device;
+	unsigned int	pci_device_id;
+	unsigned int	pci_subsystem_id;
+	char			bus_id[32];
+}	nvml_pci_info_t;
+
+typedef int	(*nvml_void_fn)(void);
+typedef int	(*nvml_count_fn)(unsigned int *);
+typedef int	(*nvml_handle_fn)(unsigned int, void **);
+typedef int	(*nvml_mem_fn)(void *, nvml_memory_t *);
+typedef int	(*nvml_pci_fn)(void *, nvml_pci_info_t *);
+typedef int	(*nvml_name_fn)(void *, char *, unsigned int);
+
+struct	s_nvml_dev
+{
+	unsigned int		domain;
+	unsigned int		bus;
+	unsigned int		device;
+	bool				pci_known;
+	unsigned long long	free;
+	unsigned long long	total;
+};
+
+/* Loads the driver's NVML from the system location only (never the
+ * current directory or PATH), queries memory once and unloads it.
+ * Returns the number of devices read; 0 if NVML is absent or fails. */
+size_t	nvml_query(s_nvml_dev *out, size_t max_out)
+{
+	void			*lib = NULL;
+	size_t			n_out = 0;
+	unsigned int	count = 0;
+
+#if defined(_WIN32)
+	lib = (void *)LoadLibraryExA("nvml.dll", NULL,
+			LOAD_LIBRARY_SEARCH_SYSTEM32);
+# define NVML_SYM(name) ((void *)GetProcAddress((HMODULE)lib, name))
+#elif !defined(__APPLE__)
+	lib = dlopen("libnvidia-ml.so.1", RTLD_NOW | RTLD_LOCAL);
+# define NVML_SYM(name) dlsym(lib, name)
+#endif
+#if defined(__APPLE__)
+	(void)out;
+	(void)max_out;
+	(void)count;
+	return (0);
+#else
+	if (lib == NULL)
+		return (0);
+	nvml_void_fn	init = (nvml_void_fn)NVML_SYM("nvmlInit_v2");
+	nvml_void_fn	shutdown = (nvml_void_fn)NVML_SYM("nvmlShutdown");
+	nvml_count_fn	get_count = (nvml_count_fn)NVML_SYM(
+			"nvmlDeviceGetCount_v2");
+	nvml_handle_fn	get_handle = (nvml_handle_fn)NVML_SYM(
+			"nvmlDeviceGetHandleByIndex_v2");
+	nvml_mem_fn		get_mem = (nvml_mem_fn)NVML_SYM("nvmlDeviceGetMemoryInfo");
+	nvml_pci_fn		get_pci = (nvml_pci_fn)NVML_SYM("nvmlDeviceGetPciInfo_v3");
+
+	if (init != NULL && shutdown != NULL && get_count != NULL
+		&& get_handle != NULL && get_mem != NULL && init() == 0)
+	{
+		if (get_count(&count) == 0)
+		{
+			for (unsigned int i = 0; i < count && n_out < max_out; ++i)
+			{
+				void			*h = NULL;
+				nvml_memory_t	mem;
+				nvml_pci_info_t	pci;
+
+				if (get_handle(i, &h) != 0 || get_mem(h, &mem) != 0
+					|| mem.total == 0 || mem.free > mem.total)
+					continue;
+				out[n_out].free = mem.free;
+				out[n_out].total = mem.total;
+				out[n_out].pci_known = false;
+				memset(&pci, 0, sizeof(pci));
+				if (get_pci != NULL && get_pci(h, &pci) == 0)
+				{
+					out[n_out].domain = pci.domain;
+					out[n_out].bus = pci.bus;
+					out[n_out].device = pci.device;
+					out[n_out].pci_known = true;
+				}
+				++n_out;
+			}
+		}
+		shutdown();
+	}
+# if defined(_WIN32)
+	FreeLibrary((HMODULE)lib);
+# else
+	dlclose(lib);
+# endif
+	return (n_out);
+#endif
+#undef NVML_SYM
+}
+
+/* "0000:01:00.0" -> domain/bus/device; false if not in that form. */
+bool	parse_pci_id(const char *s, unsigned int *dom, unsigned int *bus,
+			unsigned int *dev)
+{
+	unsigned int	fn;
+
+	return (s != NULL && s[0] != '\0'
+		&& sscanf(s, "%x:%x:%x.%x", dom, bus, dev, &fn) == 4);
+}
+
+bool	is_nvidia(const membrane_gpu_device_info_t &d)
+{
+	std::string	hay = std::string(d.name) + " " + d.description;
+
+	for (auto &c : hay)
+		c = (char)std::tolower((unsigned char)c);
+	return (hay.find("nvidia") != std::string::npos);
+}
+
+}	/* namespace */
+
+/* Lowers memory_free to NVML's system-wide figure for matching NVIDIA
+ * devices; see MEMBRANE_GPU_FREE_SOURCE_NVML. */
+static void	refine_free_with_nvml(membrane_gpu_device_info_t *devs,
+				const char (*device_ids)[32], size_t n)
+{
+	s_nvml_dev	nv[MEMBRANE_GPU_MAX_DEVICES];
+	size_t		n_nv;
+	size_t		n_nvidia = 0;
+
+	for (size_t i = 0; i < n; ++i)
+		if (is_nvidia(devs[i]) && devs[i].memory_total > 0)
+			++n_nvidia;
+	if (n_nvidia == 0)
+		return ;
+	n_nv = nvml_query(nv, MEMBRANE_GPU_MAX_DEVICES);
+	if (n_nv == 0)
+		return ;
+	for (size_t i = 0; i < n; ++i)
+	{
+		unsigned int	dom;
+		unsigned int	bus;
+		unsigned int	dev;
+		const s_nvml_dev	*match = NULL;
+
+		if (!is_nvidia(devs[i]) || devs[i].memory_total == 0)
+			continue;
+		if (parse_pci_id(device_ids[i], &dom, &bus, &dev))
+		{
+			for (size_t k = 0; k < n_nv; ++k)
+				if (nv[k].pci_known && nv[k].domain == dom
+					&& nv[k].bus == bus && nv[k].device == dev)
+					match = &nv[k];
+		}
+		else if (n_nvidia == 1 && n_nv == 1)
+			match = &nv[0];
+		if (match == NULL)
+			continue;
+		if ((uint64_t)match->free < devs[i].memory_free)
+			devs[i].memory_free = (uint64_t)match->free;
+		devs[i].memory_free_source = MEMBRANE_GPU_FREE_SOURCE_NVML;
+	}
+}
+
 size_t	membrane_gpu_list_devices(membrane_gpu_device_info_t *out,
 			size_t max_out)
 {
 	size_t	n;
 	size_t	i;
+	char	device_ids[MEMBRANE_GPU_MAX_DEVICES][32];
 
 	n = ggml_backend_dev_count();
+	if (max_out > MEMBRANE_GPU_MAX_DEVICES)
+		max_out = MEMBRANE_GPU_MAX_DEVICES;
 	if (n > max_out)
 		n = max_out;
 	for (i = 0; i < n; ++i)
@@ -109,9 +297,13 @@ size_t	membrane_gpu_list_devices(membrane_gpu_device_info_t *out,
 			ggml_backend_reg_name(ggml_backend_dev_backend_reg(dev)));
 		out[i].memory_free = props.memory_free;
 		out[i].memory_total = props.memory_total;
+		out[i].memory_free_source = MEMBRANE_GPU_FREE_SOURCE_BACKEND;
 		out[i].type = membrane_type_from_ggml(props.type);
 		out[i].native_handle = dev;
+		copy_bounded(device_ids[i], sizeof(device_ids[i]),
+			props.device_id != NULL ? props.device_id : "");
 	}
+	refine_free_with_nvml(out, device_ids, n);
 	return (n);
 }
 

@@ -1,4 +1,6 @@
 #include "decode_loop.h"
+
+#include <exception>
 #include "membrane/clock_compat.h"
 
 #include <algorithm>
@@ -113,6 +115,57 @@ bool	decode_prompt(llama_context *ctx,
 	return (true);
 }
 
+bool	membrane_sampling_is_custom(const membrane_sampling_params_t *params)
+{
+	if (params == NULL)
+		return (false);
+	return (params->temperature > 0.0f
+		|| (params->grammar != NULL && params->grammar[0] != '\0'));
+}
+
+struct llama_sampler	*membrane_sampling_chain_create(
+				const llama_vocab *vocab,
+				const membrane_sampling_params_t *params, bool *grammar_failed)
+{
+	struct llama_sampler	*chain;
+	struct llama_sampler	*grammar;
+
+	if (grammar_failed != NULL)
+		*grammar_failed = false;
+	if (!membrane_sampling_is_custom(params))
+		return (NULL);
+	chain = llama_sampler_chain_init(llama_sampler_chain_default_params());
+	if (chain == NULL)
+		return (NULL);
+	if (params->grammar != NULL && params->grammar[0] != '\0')
+	{
+		grammar = llama_sampler_init_grammar(vocab, params->grammar, "root");
+		if (grammar == NULL)
+		{
+			if (grammar_failed != NULL)
+				*grammar_failed = true;
+			llama_sampler_free(chain);
+			return (NULL);
+		}
+		llama_sampler_chain_add(chain, grammar);
+	}
+	if (params->temperature <= 0.0f)
+		llama_sampler_chain_add(chain, llama_sampler_init_greedy());
+	else
+	{
+		if (params->top_k > 0)
+			llama_sampler_chain_add(chain,
+				llama_sampler_init_top_k(params->top_k));
+		if (params->top_p > 0.0f && params->top_p < 1.0f)
+			llama_sampler_chain_add(chain,
+				llama_sampler_init_top_p(params->top_p, 1));
+		llama_sampler_chain_add(chain,
+			llama_sampler_init_temp(params->temperature));
+		llama_sampler_chain_add(chain, llama_sampler_init_dist(params->seed));
+	}
+	return (chain);
+}
+
 /*
  * Free-running (teacher_force == NULL): argmax's its own logits each
  * step, stops at EOG or gen_tokens steps, whichever first.
@@ -136,9 +189,12 @@ void	run_generation(llama_context *ctx, const llama_vocab *vocab,
 				gen_run_result_t *out, membrane_token_cb_t token_cb,
 				void *token_cb_ud, double *out_first_token_ms,
 				const std::atomic<bool> *cancel_flag, bool *out_cancelled,
-				bool render_special_tokens)
+				bool render_special_tokens,
+				const membrane_sampling_params_t *sampling)
 {
 	int			step;
+	struct llama_sampler	*chain;
+	bool		grammar_failed;
 	int			limit;
 	const float	*logits;
 	llama_token	tok;
@@ -154,6 +210,20 @@ void	run_generation(llama_context *ctx, const llama_vocab *vocab,
 		*out_cancelled = false;
 	out->ok = true;
 	out->stopped_eog = false;
+	out->grammar_failed = false;
+	chain = NULL;
+	if (teacher_force == NULL && membrane_sampling_is_custom(sampling))
+	{
+		grammar_failed = false;
+		chain = membrane_sampling_chain_create(vocab, sampling,
+				&grammar_failed);
+		if (chain == NULL)
+		{
+			out->ok = false;
+			out->grammar_failed = grammar_failed;
+			return ;
+		}
+	}
 	limit = teacher_force != NULL ? (int)teacher_force->size() : gen_tokens;
 	step = 0;
 	while (step < limit)
@@ -190,7 +260,26 @@ void	run_generation(llama_context *ctx, const llama_vocab *vocab,
 			tok = (llama_token)(*teacher_force)[step];
 		else
 		{
-			tok = (llama_token)argmax(logits, n_vocab);
+			/* v1.3: a custom chain samples AND accepts (grammar state
+			 * advances) in one call; argmax stays the default. */
+			if (chain == NULL)
+				tok = (llama_token)argmax(logits, n_vocab);
+			else
+			{
+				/* llama-grammar.cpp throws std::runtime_error if a grammar
+				 * reaches a state with no legal continuation; that must
+				 * end this request, never escape into a server thread. */
+				try
+				{
+					tok = llama_sampler_sample(chain, ctx, -1);
+				}
+				catch (const std::exception &)
+				{
+					fprintf(stderr, "membrane: constrained sampling failed\n");
+					out->ok = false;
+					break ;
+				}
+			}
 			if (llama_vocab_is_eog(vocab, tok))
 			{
 				out->stopped_eog = true;
@@ -221,6 +310,8 @@ void	run_generation(llama_context *ctx, const llama_vocab *vocab,
 		*abs_pos += 1;
 		step++;
 	}
+	if (chain != NULL)
+		llama_sampler_free(chain);
 }
 
 /* Phase 12H: the real llama_context_params.kv_dev_override callback --
@@ -259,7 +350,8 @@ bool	run_kv_store_pass(llama_model *model,
 				gen_run_result_t *out, membrane_token_cb_t token_cb,
 				void *token_cb_ud, const membrane_kv_placement_map_t *kv_placement,
 				int *out_failure_stage, const std::atomic<bool> *cancel_flag,
-				bool *out_cancelled, bool render_special_tokens)
+				bool *out_cancelled, bool render_special_tokens,
+				const membrane_sampling_params_t *sampling)
 {
 	llama_context				*ctx;
 	llama_context_params		cp;
@@ -362,7 +454,7 @@ bool	run_kv_store_pass(llama_model *model,
 	run_generation(ctx, vocab, n_vocab, gen_tokens, collector, NULL, debug,
 		capture_logits, teacher_force, &abs_pos, text_out, out, token_cb,
 		token_cb_ud, &tel->first_token_ms, cancel_flag, out_cancelled,
-		render_special_tokens);
+		render_special_tokens, sampling);
 	gen_seconds = seconds_since(&t0);
 	membrane_kv_store_read_rss(&tel->rss_final);
 	tel->prompt_ms = prompt_seconds * 1000.0;

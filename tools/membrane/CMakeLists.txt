@@ -180,6 +180,17 @@ target_include_directories(membrane_adaptive_controller PUBLIC
 target_include_directories(membrane_adaptive_controller PRIVATE
   ${CMAKE_SOURCE_DIR}/third_party/llama.cpp/ggml/include)
 
+# v1.3 (Milestone N1): response_format -> GBNF grammar + independent
+# post-generation validation (structured_output.h's own top comment).
+add_library(membrane_structured_output STATIC structured_output.cpp)
+set_target_properties(membrane_structured_output PROPERTIES
+  CXX_STANDARD 17
+  CXX_STANDARD_REQUIRED ON)
+target_link_libraries(membrane_structured_output PUBLIC membrane_sanitizers)
+target_include_directories(membrane_structured_output PUBLIC
+  ${CMAKE_SOURCE_DIR}/tools/membrane
+  ${MEMBRANE_NLOHMANN_JSON_INCLUDE_DIR})
+
 add_library(membrane_server STATIC server.cpp)
 set_target_properties(membrane_server PROPERTIES
   CXX_STANDARD 17
@@ -187,7 +198,7 @@ set_target_properties(membrane_server PROPERTIES
 target_link_libraries(membrane_server PUBLIC membrane_registry_core
   membrane_runtime_session membrane_cpp_httplib membrane_product_cli
   membrane_utf8_stream membrane_chat_finish_reason membrane_server_config
-  membrane_adaptive_controller llama)
+  membrane_adaptive_controller membrane_structured_output llama)
 target_include_directories(membrane_server PUBLIC
   ${CMAKE_SOURCE_DIR}/tools/membrane)
 target_include_directories(membrane_server PRIVATE
@@ -1205,6 +1216,16 @@ if(MEMBRANE_BUILD_TESTS)
   target_include_directories(test_chat_finish_reason PRIVATE
     ${CMAKE_SOURCE_DIR}/tests/unit)
   add_test(NAME test_chat_finish_reason COMMAND test_chat_finish_reason)
+
+  add_executable(test_structured_output test_structured_output.cpp)
+  set_target_properties(test_structured_output PROPERTIES
+    CXX_STANDARD 17
+    CXX_STANDARD_REQUIRED ON)
+  target_link_libraries(test_structured_output PRIVATE
+    membrane_structured_output llama)
+  target_include_directories(test_structured_output PRIVATE
+    ${CMAKE_SOURCE_DIR}/tests/unit)
+  add_test(NAME test_structured_output COMMAND test_structured_output)
 
   add_executable(test_systemd_unit test_systemd_unit.cpp)
   set_target_properties(test_systemd_unit PROPERTIES

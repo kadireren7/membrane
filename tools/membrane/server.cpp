@@ -35,6 +35,7 @@
 #include "fs_util.h"
 #include "server_config.h"
 #include "adaptive_controller.h"
+#include "structured_output.h"
 
 #include <sys/stat.h>
 
@@ -1310,6 +1311,13 @@ static void	handle_capabilities(s_membrane_server_model_state *st,
 
 	j["streaming"] = true;
 	j["stop"] = true;
+	/* v1.3: see docs/structured-output.md for the json_schema subset. */
+	j["response_format"] = {"text", "json_object", "json_schema"};
+	j["structured_output"] = {{"enforcement", "grammar"},
+		{"post_validation", true}, {"streaming", false},
+		{"json_schema_subset", "docs/structured-output.md"}};
+	j["sampling"] = {{"default", "greedy"}, {"parameters",
+		{"temperature", "top_p", "top_k", "seed"}}};
 	j["tool_calling"] = false;
 	j["embeddings"] = false;
 
@@ -1743,6 +1751,10 @@ struct s_stream_request_state
 	std::string					model_name;
 	int							max_tokens = 0;
 	bool						include_usage = false;
+	membrane_sampling_params_t	sampling = {};	/* v1.3: per-request
+										 * token selection (never a
+										 * grammar: streaming with
+										 * response_format is rejected) */
 	/* Mega Phase E, PR E2: `st` (for its now-global decode_gate ONLY --
 	 * see s_membrane_server_model_state's own top comment on why that
 	 * gate stayed global, not per-slot) and `slot` (this request's own
@@ -1810,6 +1822,7 @@ static void	stream_worker_fn(std::shared_ptr<s_stream_request_state> state)
 	gen_req.token_cb = stream_token_cb;
 	gen_req.token_cb_ud = &wctx;
 	gen_req.cancel_flag = &state->gen_cancel_flag;
+	gen_req.sampling = &state->sampling;
 	/* Real v1.0.0 user-session finding: prompt_text here is always
 	 * apply_chat_template()'s own rendered output, whose literal
 	 * "<|im_start|>"/"<|im_end|>"-style control-token text MUST be
@@ -2129,7 +2142,7 @@ static void	handle_chat_completions(s_membrane_server_model_state *st,
 	 * unless the request explicitly opts in via stream_options.
 	 * include_usage -- ignored entirely (never an error) when stream is
 	 * false, matching every other unsupported-but-harmless request field
-	 * this endpoint already tolerates (e.g. temperature/top_p). */
+	 * this endpoint already tolerates. */
 	bool	want_usage_in_stream = want_stream && body.contains("stream_options")
 			&& body["stream_options"].is_object()
 			&& body["stream_options"].value("include_usage", false);
@@ -2173,23 +2186,133 @@ static void	handle_chat_completions(s_membrane_server_model_state *st,
 			"from the request (see docs/api-contract.md)");
 		return ;
 	}
-	/* Section 14: response_format is only ever a real no-op for its own
-	 * default ("text", or the field simply absent) -- any other value
-	 * (e.g. "json_object"/"json_schema") is rejected explicitly rather
-	 * than silently ignored, since this server has no JSON-mode grammar/
-	 * constrained-decoding path that could actually honor it (Section
-	 * 14: "do not pretend JSON mode exists merely by prompt injection"). */
-	if (body.contains("response_format") && body["response_format"].is_object()
-		&& body["response_format"].value("type", std::string("text"))
-			!= "text")
+	/* v1.3 (Milestone N1): response_format is enforced with a llama.cpp
+	 * grammar plus an independent post-generation check
+	 * (structured_output.h). Anything outside the documented subset is
+	 * a 400, never a silent unconstrained run. */
+	s_membrane_structured_spec	structured;
+
+	if (body.contains("response_format") && !body["response_format"].is_null())
 	{
-		send_json_error(res, 400, "UNSUPPORTED_RESPONSE_FORMAT",
-			"response_format type '"
-			+ body["response_format"].value("type", std::string(""))
-			+ "' is not supported -- only the default (\"text\", or the "
-			"field omitted entirely) is supported");
+		std::string	rf_code;
+		std::string	rf_message;
+
+		if (!membrane_structured_from_request(body["response_format"],
+				&structured, &rf_code, &rf_message))
+		{
+			send_json_error(res, 400, rf_code, rf_message);
+			return ;
+		}
+	}
+	if (structured.kind != MEMBRANE_STRUCTURED_NONE)
+	{
+		struct llama_sampler	*probe;
+
+		if (want_stream)
+		{
+			send_json_error(res, 400, "UNSUPPORTED_STREAMING_RESPONSE_FORMAT",
+				"response_format json_object/json_schema needs \"stream\": "
+				"false -- the output is validated as a whole before it is "
+				"returned");
+			return ;
+		}
+		if (body.contains("stop") && !body["stop"].is_null())
+		{
+			send_json_error(res, 400, "INVALID_REQUEST", "\"stop\" cannot "
+				"be combined with json_object/json_schema output (a stop "
+				"string could cut the JSON short)");
+			return ;
+		}
+		/* Parse-only compile (NULL vocab): a grammar llama.cpp would
+		 * refuse is caught before any queueing or model work. */
+		probe = llama_sampler_init_grammar(NULL, structured.grammar.c_str(),
+				"root");
+		if (probe == NULL)
+		{
+			send_json_error(res, 500, "GRAMMAR_COMPILE_FAILED", "the "
+				"response_format could not be compiled into a grammar");
+			return ;
+		}
+		llama_sampler_free(probe);
+	}
+	/* v1.3 (Milestone N2): sampling. temperature absent or 0 keeps the
+	 * historical greedy decoding (MEMBRANE's documented default -- note
+	 * OpenAI's own default is 1.0). Every accepted field is either used
+	 * or reported as having no effect in "membrane.sampling"; an
+	 * out-of-range value is a 400. */
+	membrane_sampling_params_t	sampling = {};
+	bool						seed_given = false;
+
+	sampling.top_p = 1.0f;
+	if (body.contains("temperature") && !body["temperature"].is_null())
+	{
+		if (!body["temperature"].is_number()
+			|| body["temperature"].get<double>() < 0.0
+			|| body["temperature"].get<double>() > 2.0)
+		{
+			send_json_error(res, 400, "INVALID_REQUEST", "\"temperature\" "
+				"must be a number from 0 to 2");
+			return ;
+		}
+		sampling.temperature = (float)body["temperature"].get<double>();
+	}
+	if (body.contains("top_p") && !body["top_p"].is_null())
+	{
+		if (!body["top_p"].is_number() || body["top_p"].get<double>() <= 0.0
+			|| body["top_p"].get<double>() > 1.0)
+		{
+			send_json_error(res, 400, "INVALID_REQUEST", "\"top_p\" must be "
+				"a number greater than 0 and at most 1");
+			return ;
+		}
+		sampling.top_p = (float)body["top_p"].get<double>();
+	}
+	if (body.contains("top_k") && !body["top_k"].is_null())
+	{
+		if (!body["top_k"].is_number_integer()
+			|| body["top_k"].get<long long>() < 0
+			|| body["top_k"].get<long long>() > 1000)
+		{
+			send_json_error(res, 400, "INVALID_REQUEST", "\"top_k\" must be "
+				"an integer from 0 (disabled) to 1000");
+			return ;
+		}
+		sampling.top_k = (int32_t)body["top_k"].get<long long>();
+	}
+	sampling.seed = LLAMA_DEFAULT_SEED;
+	if (body.contains("seed") && !body["seed"].is_null())
+	{
+		if (!body["seed"].is_number_integer()
+			|| body["seed"].get<long long>() < 0
+			|| body["seed"].get<long long>() >= (long long)LLAMA_DEFAULT_SEED)
+		{
+			send_json_error(res, 400, "INVALID_REQUEST", "\"seed\" must be "
+				"an integer from 0 to 4294967294");
+			return ;
+		}
+		sampling.seed = (uint32_t)body["seed"].get<long long>();
+		seed_given = true;
+	}
+	if (body.contains("n") && !body["n"].is_null()
+		&& !(body["n"].is_number_integer() && body["n"].get<long long>() == 1))
+	{
+		send_json_error(res, 400, "INVALID_REQUEST", "only \"n\": 1 is "
+			"supported");
 		return ;
 	}
+	sampling.grammar = structured.grammar.empty() ? NULL
+		: structured.grammar.c_str();
+	json	sampling_report;
+
+	if (sampling.temperature <= 0.0f)
+		sampling_report = {{"mode", "greedy"}, {"temperature", 0},
+			{"note", "temperature 0 or absent: argmax decoding; top_p, "
+				"top_k and seed have no effect"}};
+	else
+		sampling_report = {{"mode", "sampled"},
+			{"temperature", sampling.temperature},
+			{"top_p", sampling.top_p}, {"top_k", sampling.top_k},
+			{"seed", seed_given ? json(sampling.seed) : json(nullptr)}};
 	/* Section 12: real stop-string support -- see find_stop_match()/
 	 * stream_token_cb()'s own top comments for the full design. Accepts
 	 * the same two real shapes OpenAI's own API does: a single string,
@@ -2354,6 +2477,8 @@ static void	handle_chat_completions(s_membrane_server_model_state *st,
 		state->max_tokens = max_tokens;
 		state->include_usage = want_usage_in_stream;
 		state->stop_sequences = stop_sequences;
+		state->sampling = sampling;
+		state->sampling.grammar = NULL;
 		state->id = id_buf;
 		state->local_session = slot->session;	/* PR E1: real value copy,
 									 * taken while `lock` is still held --
@@ -2435,6 +2560,7 @@ static void	handle_chat_completions(s_membrane_server_model_state *st,
 	gen_req.token_cb = nonstream_stop_token_cb;
 	gen_req.token_cb_ud = &nonstream_stop_ctx;
 	gen_req.cancel_flag = &nonstream_stop_flag;
+	gen_req.sampling = &sampling;
 	/* Mega Phase E, PR E1, Section 4 of the task: explicit request
 	 * lifecycle for the non-streaming path too -- a plain local (this
 	 * function has no concurrent reader of its own request's state,
@@ -2487,6 +2613,12 @@ static void	handle_chat_completions(s_membrane_server_model_state *st,
 		req_state = membrane_request_state_t::FAILED;
 	else
 		req_state = membrane_request_state_t::DONE;
+	if (!gen_res.ok && gen_res.gen_result.grammar_failed)
+	{
+		send_json_error(res, 500, "GRAMMAR_COMPILE_FAILED", "the "
+			"response_format grammar could not be loaded for this model");
+		return ;
+	}
 	if (!gen_res.ok)
 	{
 		if (gen_res.err.set)
@@ -2503,6 +2635,33 @@ static void	handle_chat_completions(s_membrane_server_model_state *st,
 			? nonstream_stop_ctx.acc.substr(0, nonstream_stop_ctx.match_pos)
 			: gen_res.text;
 	json		response;
+	json		structured_report;
+
+	if (structured.kind != MEMBRANE_STRUCTURED_NONE)
+	{
+		std::string	why;
+
+		structured_report = {{"mode", structured.kind
+			== MEMBRANE_STRUCTURED_JSON_OBJECT ? "json_object"
+			: "json_schema"}, {"enforcement", "grammar"}};
+		if (!gen_res.gen_result.stopped_eog)
+		{
+			/* max_tokens ran out before the grammar completed: OpenAI
+			 * semantics (finish_reason "length"), reported, never
+			 * passed off as valid. */
+			structured_report["validated"] = false;
+			structured_report["reason"] = "truncated: max_tokens reached "
+				"before the JSON value was complete";
+		}
+		else if (!membrane_structured_validate(structured, final_text, &why))
+		{
+			send_json_error(res, 500, "STRUCTURED_OUTPUT_INVALID", "the "
+				"constrained output failed validation (" + why + ")");
+			return ;
+		}
+		else
+			structured_report["validated"] = true;
+	}
 
 	response["id"] = id_buf;
 	response["object"] = "chat.completion";
@@ -2532,9 +2691,10 @@ static void	handle_chat_completions(s_membrane_server_model_state *st,
 		{"kv_precision", kv_name},
 		{"kv_placement", local_session.gs.kv_placement_resolved
 			? "placed" : "default"},
-		{"sampling", "greedy (temperature/top_p not yet supported -- "
-			"any request value is accepted and ignored)"},
+		{"sampling", sampling_report},
 	};
+	if (structured.kind != MEMBRANE_STRUCTURED_NONE)
+		response["membrane"]["structured_output"] = structured_report;
 	res.set_content(response.dump(), "application/json");
 	/* req_state's own real value (DONE at this point, always -- the
 	 * earlier CANCELLED/ERROR branches both return before reaching here)

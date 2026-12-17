@@ -1,4 +1,5 @@
 #include <cerrno>
+#include "membrane/cpu_baseline.h"
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
@@ -509,6 +510,16 @@ static int	membrane_main(int argc, char **argv)
  * (`membrane observe | head`, EPIPE) is not a failure. */
 int	main(int argc, char **argv)
 {
+	const char	*missing = membrane_cpu_missing_feature();
+
+	if (missing != NULL)
+	{
+		fprintf(stderr, "membrane: this package needs an x86-64 CPU with "
+			"AVX2, FMA and F16C (missing: %s).\n"
+			"See docs/support-matrix.md (CPU requirements).\n", missing);
+		return (MEMBRANE_EXIT_RUNTIME_ERROR);
+	}
+
 	int	rc = membrane_main(argc, argv);
 
 	errno = 0;

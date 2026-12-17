@@ -57,6 +57,13 @@ tar -xzf membrane_1.2.1_macos_arm64.tar.gz
 .\membrane_1.2.1_windows_x86_64\bin\membrane.exe --version
 ```
 
+To type plain `membrane` in that PowerShell window, add the folder to `PATH` for
+this session (or add it to your user `PATH` in Windows settings to keep it):
+
+```powershell
+$env:PATH = "$PWD\membrane_1.2.1_windows_x86_64\bin;$env:PATH"
+```
+
 The macOS and Windows archives are currently **unsigned**, so Gatekeeper or SmartScreen
 may warn the first time: see [install](docs/install.md) for what to do, and verify the
 file against `SHA256SUMS` from the same release page.
@@ -156,7 +163,7 @@ hardware picture but does not execute across multiple GPUs. Details:
 ## What MEMBRANE does not do
 
 - No multi-GPU execution or distributed orchestration.
-- No tool calling, embeddings or `response_format` (rejected explicitly, never dropped).
+- No tool calling or embeddings (rejected explicitly, never dropped). `response_format` supports `json_object` and a [JSON Schema subset](docs/structured-output.md), enforced by grammar.
 - No authentication: the server binds to loopback, and that is the security boundary.
 - No claim that it makes any runtime faster; measured results are scoped and listed in
   [direct-cli-and-results](docs/direct-cli-and-results.md).

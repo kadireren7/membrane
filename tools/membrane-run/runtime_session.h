@@ -371,6 +371,9 @@ typedef struct s_membrane_generation_request
 											 * completions path sets this,
 											 * closing a real, fixed v1.0.0
 											 * special-token-leakage bug. */
+	const membrane_sampling_params_t	*sampling = NULL;	/* v1.3: NULL =
+										 * historical argmax; see
+										 * decode_loop.h */
 }	membrane_generation_request_t;
 
 typedef struct s_membrane_generation_result

@@ -105,19 +105,28 @@ case an omitted or empty `"model"` field falls back to it),
 (optional — see "Stop sequences" below). `stream: true` — see
 "Streaming" below.
 
-`temperature`/`top_p`/`presence_penalty`/`frequency_penalty`/`n`/`user`/
-`logprobs`/`seed` are all accepted and **ignored** (harmless — none of
-them change intended behavior enough to warrant an error; see
-`docs/api-contract.md`'s field table) — the underlying decode loop is
-greedy-only (argmax) today, no sampling support exists in this project
-yet; the response's own `membrane.sampling` field says so explicitly
-rather than silently claiming otherwise. `seed` specifically is a real
-no-op, not a false claim: greedy decoding with no RNG anywhere is
-already fully deterministic given identical inputs.
+**Sampling (v1.3).** `temperature` (0–2), `top_p` (>0–1), `top_k`
+(0–1000, 0 = off) and `seed` (0–4294967294) are implemented with
+llama.cpp's own samplers, one independent sampler chain per request.
+`temperature` absent or `0` keeps MEMBRANE's historical **greedy**
+decoding (note: OpenAI's own default is 1.0); `top_p`/`top_k`/`seed`
+then have no effect, and the response's `membrane.sampling` says so.
+With `temperature > 0` and a `seed`, a repeated request on the same
+build and hardware gives the same text (observed on CPU; not
+guaranteed across backends or builds). Without a `seed` each request
+draws a random one. Out-of-range values are `400 INVALID_REQUEST`, and
+`n` other than 1 is rejected. `presence_penalty`/`frequency_penalty`/
+`user`/`logprobs` are still accepted and ignored.
 
-`tools`/`tool_choice` and `response_format` (anything other than the
-default `"text"`) are explicitly **rejected** (`400`), never silently
-ignored — see "Not implemented" below for why.
+**Structured output (v1.3).** `response_format` accepts `{"type":
+"text"}`, `{"type": "json_object"}` and `{"type": "json_schema",
+"json_schema": {"name": ..., "schema": {...}}}` with a documented
+schema subset — enforced by a llama.cpp grammar at token level and
+re-validated after generation. See [structured-output.md](structured-output.md).
+It cannot be combined with `stream: true` or `stop`.
+
+`tools`/`tool_choice` are explicitly **rejected** (`400`), never
+silently ignored — see "Not implemented" below for why.
 
 ### Stop sequences (`stop`) — PR D7
 
@@ -150,7 +159,8 @@ Response (OpenAI shape plus one additive `membrane` object):
     "finish_reason": "stop"}],
   "usage": {"prompt_tokens": 12, "completion_tokens": 8, "total_tokens": 20},
   "membrane": {"context": 512, "gpu_layers": 0, "kv_precision": "q8",
-    "kv_placement": "default", "sampling": "greedy (...)"}
+    "kv_placement": "default",
+    "sampling": {"mode": "greedy", "temperature": 0, "note": "..."}}
 }
 ```
 
@@ -527,7 +537,12 @@ SSE `data: {"error": {...}}` event — see "Streaming" above.
 | 503 | `NO_FEASIBLE_CONTEXT` | no context/hardware plan could be resolved (e.g. insufficient host memory) |
 | 503 | `SERVER_BUSY` | too many chat completion requests are already in flight (PR B3, "Bounded request admission" above) — includes a `Retry-After` header |
 | 400 | `UNSUPPORTED_TOOL_CALLING` | the request included `"tools"`/`"tool_choice"` (PR D7, Section 15: MEMBRANE does not execute tools — rejected explicitly rather than silently ignored, since silently dropping the schema would mislead a client into expecting a tool call back) |
-| 400 | `UNSUPPORTED_RESPONSE_FORMAT` | `"response_format"` requested anything other than the default (`"text"`, or the field omitted) — this server has no constrained-decoding/JSON-mode path that could actually honor it (PR D7, Section 14) |
+| 400 | `UNSUPPORTED_RESPONSE_FORMAT` | `"response_format"` named a type other than `text`, `json_object` or `json_schema` |
+| 400 | `UNSUPPORTED_SCHEMA` | the `json_schema` uses a keyword or shape outside the supported subset (v1.3, see structured-output.md) |
+| 400 | `SCHEMA_TOO_COMPLEX` | the `json_schema` exceeds a size, depth, property, item or length limit (v1.3) |
+| 400 | `UNSUPPORTED_STREAMING_RESPONSE_FORMAT` | `json_object`/`json_schema` was combined with `stream: true` (v1.3: the output is validated as a whole before it is returned) |
+| 500 | `GRAMMAR_COMPILE_FAILED` | the generated grammar could not be loaded (v1.3; indicates a MEMBRANE bug, never a silent unconstrained run) |
+| 500 | `STRUCTURED_OUTPUT_INVALID` | a complete constrained output failed the independent post-generation check, e.g. a duplicate key in `json_object` mode (v1.3) |
 | 400 | `CTX_TOO_SMALL_FOR_PROMPT` | the prompt is far larger (raw byte length, a cheap pre-tokenization check) than the model's own real maximum context — rejected before an expensive real tokenization attempt (PR D8, Section 15: a real, disclosed PR D7 finding that an extremely oversized prompt could make the server unresponsive for minutes on a memory-constrained host, root-caused and fixed this phase) |
 | 503 | `MODEL_SWITCH_BUSY` | a switch to a different model was requested, but a request against the currently-loaded model is still decoding and didn't drain within a bounded (~5s) wait (PR E1) — the current model is left fully intact and still serving; retry shortly |
 | 503 | `RESIDENCY_EXHAUSTED` | multi-model residency (PR E2): every resident slot is either pinned or actively generating, so no slot is available to load a not-yet-resident model — see "Multi-model residency" above |
@@ -610,18 +625,10 @@ claimed "tested".
   the Errors table below), never silently dropped. MEMBRANE does not
   execute tools; accepting the schema and silently ignoring it would
   let a client believe a tool call might come back when one never will.
-- `response_format` beyond the default (`"text"`, or the field omitted)
-  — evaluated for PR D7 (Section 14) and explicitly rejected
-  (`UNSUPPORTED_RESPONSE_FORMAT`) rather than silently ignored: this
-  server has no constrained-decoding/JSON-mode grammar path that could
-  actually honor `{"type": "json_object"}`, and pretending it works via
-  prompt injection alone would be dishonest.
-- Sampling beyond greedy decoding (temperature/top_p/etc. are accepted
-  and ignored, never faked). `seed` is likewise accepted and ignored —
-  not a false determinism claim: greedy decoding with no RNG anywhere
-  in the decode loop is already fully deterministic given identical
-  model/prompt/parameters, a stronger guarantee than seed-based
-  determinism alone would provide.
+- JSON Schema beyond the v1.3 subset ($ref, anyOf/oneOf, pattern,
+  format, numeric ranges, optional properties) and structured output
+  while streaming — rejected explicitly, see structured-output.md.
+- `presence_penalty`/`frequency_penalty`/`logprobs` (accepted, ignored).
 - Multiple simultaneously-resident models.
 - An idle-model timeout (unload after N minutes of no requests) —
   evaluated for PR B3 and deliberately deferred: no clear evidence yet

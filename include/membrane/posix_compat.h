@@ -33,12 +33,14 @@
  * is never populated -- Windows has no equivalent interruption signal
  * for Sleep() to report, and neither real caller here ever reads it
  * (both pass NULL). */
+# ifndef __MINGW32__
 static inline int	nanosleep(const struct timespec *req, struct timespec *rem)
 {
 	(void)rem;
 	Sleep((DWORD)(req->tv_sec * 1000 + req->tv_nsec / 1000000));
 	return (0);
 }
+# endif
 
 /* setenv()/unsetenv() (used by this phase's own real regression-guard
  * tests -- test_windows_task.cpp/test_systemd_unit.cpp/test_launchd_

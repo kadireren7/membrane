@@ -7,11 +7,14 @@ add_library(membrane_gpu_device STATIC gpu_device.cpp)
 set_target_properties(membrane_gpu_device PROPERTIES
   CXX_STANDARD 17
   CXX_STANDARD_REQUIRED ON)
-target_link_libraries(membrane_gpu_device PRIVATE llama)
+# ${CMAKE_DL_LIBS}: v1.3 loads the NVIDIA driver's NVML at runtime
+# (gpu_device.cpp) -- never linked, never required.
+target_link_libraries(membrane_gpu_device PRIVATE llama ${CMAKE_DL_LIBS})
 target_include_directories(membrane_gpu_device PUBLIC
   ${CMAKE_SOURCE_DIR}/tools/membrane-run)
 target_include_directories(membrane_gpu_device PRIVATE
-  ${CMAKE_SOURCE_DIR}/third_party/llama.cpp/ggml/include)
+  ${CMAKE_SOURCE_DIR}/third_party/llama.cpp/ggml/include
+  ${CMAKE_SOURCE_DIR}/include)
 
 # Mega Phase A, PR A1: the reusable runtime-session core (runtime_session.h's
 # own top comment has the full contract) -- model lifecycle, planner
