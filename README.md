@@ -99,7 +99,13 @@ measurements instead of guesses.
 - **Can adapt, if you opt in.** Adaptive mode is off by default and bounded when
   on: it reacts to *sustained* pressure, with cooldowns, and never overrides
   your manual changes.
-- **Serves a local OpenAI-compatible API** at `http://127.0.0.1:8642/v1`.
+- **Serves a local OpenAI-compatible API** at `http://127.0.0.1:8642/v1`, with
+  grammar-enforced [JSON output](docs/structured-output.md) and real sampling.
+- **Lets several apps share it within limits you set.** A [resource budget](docs/resource-budgets.md)
+  caps how much RAM/VRAM MEMBRANE plans to use; [workload profiles](docs/workload-profiles.md)
+  let an editor's requests overtake background jobs without starving them. Every
+  admit/queue/reject decision says why. These are admission limits on MEMBRANE's own
+  estimated use, not operating-system limits.
 
 ![MEMBRANE sits between apps and runtimes](docs/assets/brand/membrane-architecture.svg)
 
@@ -140,6 +146,9 @@ not a complete OpenAI API.
 | `membrane advise` | Read-only findings and recommendations. |
 | `membrane apply` | Dry run of what advice could be applied; `--yes` applies. |
 | `membrane adaptive status` | Show, enable or disable opt-in adaptation. |
+| `membrane budget` | Show or set the RAM/VRAM budget the server and planner stay within. |
+| `membrane profile` | Workload profiles (priority, queue) and client keys for apps. |
+| `membrane workloads` | What the running server is doing: running, queued, reserved. |
 | `membrane run MODEL` | Choose the runtime that fits and say why (`--explain` changes nothing). |
 | `membrane doctor` | Diagnose installation, hardware and service. |
 
@@ -175,6 +184,7 @@ hardware picture but does not execute across multiple GPUs. Details:
 | Start | [Quickstart](docs/quickstart.md) · [Install](docs/install.md) · [CLI reference](docs/cli-reference.md) · [Troubleshooting](docs/troubleshooting.md) |
 | Concepts | [Architecture](docs/architecture.md) · [Planner](docs/planner-v2-foundation.md) · [Observability](docs/observability.md) · [Memory intelligence](docs/memory-intelligence.md) |
 | Control | [Active control](docs/active-control.md) · [Adaptive runtime](docs/adaptive-runtime.md) · [Orchestration](docs/orchestration.md) |
+| Sharing | [Resource budgets](docs/resource-budgets.md) · [Workload profiles and scheduling](docs/workload-profiles.md) · [Structured output](docs/structured-output.md) · [Design](docs/design/workload-engine.md) |
 | Runtimes and API | [Support matrix](docs/support-matrix.md) · [API contract](docs/api-contract.md) · [Client compatibility](docs/client-compatibility.md) · [Integrations](docs/integrations.md) |
 | Trust | [Security model](docs/security-model.md) · [Model quality](docs/model-quality.md) · [Direct CLI, build options and measured results](docs/direct-cli-and-results.md) |
 | Project | [Brand](docs/brand.md) · [Release v1.2.1](docs/release-v1.2.1.md) · [Changelog](CHANGELOG.md) |

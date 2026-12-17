@@ -490,6 +490,15 @@ bool	membrane_resolve_gpu_config(const membrane_run_opts_t &o,
 	clock_gettime(CLOCK_MONOTONIC, &substage_t0);
 	n_devices = membrane_gpu_list_devices(devices, MEMBRANE_GPU_MAX_DEVICES);
 	gs->device_enumeration_ms = seconds_since(&substage_t0) * 1000.0;
+	/* v1.3 (Milestone O): a device budget caps what every later step of
+	 * this planner treats as free -- the planner itself is unchanged. */
+	if (o.has_device_budget)
+	{
+		for (i = 0; i < n_devices; ++i)
+			if (devices[i].memory_free > o.device_budget_bytes)
+				devices[i].memory_free = o.device_budget_bytes;
+		gs->reason_trace.push_back("DEVICE_BUDGET_APPLIED");
+	}
 	gpu_count = 0;
 	for (i = 0; i < n_devices; ++i)
 		if (devices[i].type == MEMBRANE_DEV_TYPE_GPU

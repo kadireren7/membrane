@@ -10,6 +10,7 @@
 #include <nlohmann/json.hpp>
 
 #include "server.h"
+#include "sha256.h"
 #include "registry_core.h"
 #include "test_helpers.h"
 
@@ -930,10 +931,103 @@ static void	test_second_instance_same_port_fails_to_bind(
 		"unaffected -- still answers /health normally");
 }
 
+/* v1.3 (Milestones O/P): identity, profiles, deadlines and the workload
+ * config files over real HTTP. Identity is resolved before the model is
+ * looked up, so these run without a model. */
+static json	chat_with_headers(const httplib::Headers &h)
+{
+	httplib::Client	cli("127.0.0.1", TEST_PORT);
+	auto			res = cli.Post("/v1/chat/completions", h,
+			hi_request().dump(), "application/json");
+	json			out = {{"status", res ? res->status : -1}};
+
+	if (res != nullptr && !res->body.empty())
+		out["body"] = json::parse(res->body, nullptr, false);
+	if (res != nullptr)
+		out["profile"] = res->get_header_value("X-Membrane-Profile");
+	return (out);
+}
+
+static void	write_file(const std::string &path, const std::string &text)
+{
+	FILE	*f = fopen(path.c_str(), "w");
+
+	TEST_ASSERT(f != NULL, "open for write");
+	fputs(text.c_str(), f);
+	fclose(f);
+}
+
+static void	test_workload_identity_and_headers(const std::string &dir)
+{
+	json	r;
+
+	r = chat_with_headers({{"X-Membrane-Profile", "interactive"}});
+	TEST_ASSERT(r["status"] == 403 && r["body"]["error"]["code"]
+		== "PROFILE_NOT_ALLOWED", "anonymous caller cannot raise priority");
+	r = chat_with_headers({{"X-Membrane-Profile", "no-such-profile"}});
+	TEST_ASSERT(r["status"] == 400 && r["body"]["error"]["code"]
+		== "UNKNOWN_PROFILE", "unknown profile");
+	r = chat_with_headers({{"X-Membrane-Profile", "background"}});
+	TEST_ASSERT(r["status"] == 404 && r["profile"] == "background",
+		"anonymous caller may lower priority; reaches model lookup");
+	r = chat_with_headers({{"Authorization", "Bearer sk-not-configured"}});
+	TEST_ASSERT(r["status"] == 404 && r["profile"] == "default",
+		"an unknown key is anonymous, as in v1.2");
+	r = chat_with_headers({{"X-Membrane-Deadline-Ms", "soon"}});
+	TEST_ASSERT(r["status"] == 400 && r["body"]["error"]["code"]
+		== "INVALID_REQUEST", "invalid deadline header");
+	r = chat_with_headers({{"X-Membrane-Deadline-Ms", "0"}});
+	TEST_ASSERT(r["status"] == 400, "deadline must be >= 1");
+
+	/* A configured client key (its SHA-256 of "test-key-123") selects its
+	 * profile and may then be raised to it; the raw key is never stored. */
+	write_file(dir + "/workloads.json", "{\"clients\": [{\"name\": \"t\", "
+		"\"key_sha256\": \"" + membrane_sha256_hex("test-key-123", 12)
+		+ "\", \"profile\": \"interactive\"}]}");
+	std::this_thread::sleep_for(std::chrono::milliseconds(1100));
+	r = chat_with_headers({{"Authorization", "Bearer test-key-123"}});
+	TEST_ASSERT(r["status"] == 404 && r["profile"] == "interactive",
+		"configured key selects its profile");
+
+	/* An invalid budget file refuses requests rather than running without
+	 * the intended limits. */
+	write_file(dir + "/budget.json", "{ not json");
+	std::this_thread::sleep_for(std::chrono::milliseconds(1100));
+	r = chat_with_headers({});
+	TEST_ASSERT(r["status"] == 503 && r["body"]["error"]["code"]
+		== "WORKLOAD_CONFIG_INVALID", "invalid budget.json fails closed");
+	write_file(dir + "/budget.json", "{\"max_host_ram\": \"8GB\"}");
+	std::this_thread::sleep_for(std::chrono::milliseconds(1100));
+	r = chat_with_headers({});
+	TEST_ASSERT(r["status"] == 404, "valid budget: requests flow again");
+
+	httplib::Client	cli("127.0.0.1", TEST_PORT);
+	auto			res = cli.Get("/membrane/v1/workloads");
+
+	TEST_ASSERT(res && res->status == 200, "GET /membrane/v1/workloads");
+	json	w = json::parse(res->body);
+
+	TEST_ASSERT(w["budget_configured"] == true
+		&& w["budget"]["max_host_ram_bytes"] == 8000000000ULL,
+		"workloads reports the budget");
+	TEST_ASSERT(w["scheduler"]["capacity"].get<int>() >= 1
+		&& w["scheduler"]["running"] == 0, "scheduler snapshot");
+	TEST_ASSERT(w["clients"].size() == 1 && !w["clients"][0].contains(
+		"key_sha256"), "client names only, never hashes");
+	TEST_ASSERT(w["profiles"].size() >= 6, "built-in profiles listed");
+	TEST_ASSERT(res->body.find("test-key-123") == std::string::npos,
+		"the key never appears");
+	remove((dir + "/budget.json").c_str());
+	remove((dir + "/workloads.json").c_str());
+	std::this_thread::sleep_for(std::chrono::milliseconds(1100));
+}
+
 int	main(void)
 {
 	std::string	dir = make_temp_registry_dir();
 
+	setenv("MEMBRANE_BUDGET_PATH", (dir + "/budget.json").c_str(), 1);
+	setenv("MEMBRANE_WORKLOADS_PATH", (dir + "/workloads.json").c_str(), 1);
 	start_test_server(dir);
 	test_health();
 	test_capabilities();
@@ -953,6 +1047,7 @@ int	main(void)
 	test_chat_response_format_json_rejected();
 	test_chat_structured_and_sampling_accepted_shape();
 	test_chat_sampling_ranges_rejected();
+	test_workload_identity_and_headers(dir);
 	test_chat_response_format_text_not_rejected();
 	test_chat_stop_too_many_entries_rejected();
 	test_chat_stop_non_string_entry_rejected();

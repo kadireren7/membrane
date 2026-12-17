@@ -21,6 +21,7 @@
 #include "product_cli.h"
 #include "runtime_adapter.h"
 #include "runtime_plan_cmd.h"
+#include "workload_engine.h"
 
 using json = nlohmann::json;
 
@@ -70,7 +71,24 @@ struct s_plan_opts
 	int			kv_placement_mode = MEMBRANE_JOINT_PLACEMENT_DEFAULT;
 	std::string	runtime;	/* Milestone H3: --runtime ID ("" = none) */
 	bool		verbose = false;	/* P8: the full pre-productization report */
+	/* v1.3 (Milestone O2): resource budget the plan must fit inside --
+	 * from --ram-budget/--vram-budget, else from budget.json. 0 = none.
+	 * Applied by capping the available RAM / free VRAM Planner v2 sees;
+	 * the planner itself is unchanged. */
+	uint64_t	ram_budget = 0;
+	uint64_t	vram_budget = 0;
+	std::string	budget_source;
 };
+
+static void	apply_plan_budget(const s_plan_opts &o, uint64_t *host_available,
+				uint64_t *device_free)
+{
+	if (o.ram_budget > 0 && host_available != NULL
+		&& *host_available > o.ram_budget)
+		*host_available = o.ram_budget;
+	if (o.vram_budget > 0 && device_free != NULL && *device_free > o.vram_budget)
+		*device_free = o.vram_budget;
+}
 
 static bool	parse_plan_opts(const std::vector<std::string> &args,
 				s_plan_opts *o, std::string *err)
@@ -160,6 +178,20 @@ static bool	parse_plan_opts(const std::vector<std::string> &args,
 			o->runtime = args[++i];
 			continue ;
 		}
+		if ((a == "--ram-budget" || a == "--vram-budget") && i + 1 < args.size())
+		{
+			std::string	e;
+			uint64_t	v = 0;
+
+			if (!membrane_parse_size(args[++i], &v, &e) || v == 0)
+			{
+				*err = a + ": " + (e.empty() ? "must be larger than 0" : e);
+				return (false);
+			}
+			(a == "--ram-budget" ? o->ram_budget : o->vram_budget) = v;
+			o->budget_source = "command line";
+			continue ;
+		}
 		if (o->name.empty() && a.size() > 0 && a[0] != '-')
 		{
 			o->name = a;
@@ -172,8 +204,29 @@ static bool	parse_plan_opts(const std::vector<std::string> &args,
 	{
 		*err = "usage: membrane plan MODEL [--ctx auto|N] [--kv "
 			"native|q8|q5|adaptive] [--gpu-layers all|auto|N] "
-			"[--quant QUANT] [--runtime RUNTIME_ID] [--verbose]";
+			"[--quant QUANT] [--runtime RUNTIME_ID] [--ram-budget SIZE] "
+			"[--vram-budget SIZE] [--verbose]";
 		return (false);
+	}
+	if (o->budget_source.empty())
+	{
+		s_membrane_budget	b;
+		bool				present = false;
+		std::string			e;
+
+		if (!membrane_budget_load(membrane_budget_path(), &b, &present, &e))
+		{
+			*err = e + " (fix or remove it: `membrane budget clear`)";
+			return (false);
+		}
+		if (present && (b.max_host_ram_bytes || b.max_device_memory_bytes))
+		{
+			o->ram_budget = b.max_host_ram_bytes
+				? b.max_host_ram_bytes - b.reserved_host_ram_bytes : 0;
+			o->vram_budget = b.max_device_memory_bytes
+				? b.max_device_memory_bytes - b.reserved_device_memory_bytes : 0;
+			o->budget_source = "membrane budget";
+		}
 	}
 	return (true);
 }
@@ -747,9 +800,20 @@ static json	plan_v2_json(const membrane_plan_v2_result_t &res)
 	return (j);
 }
 
-static void	render_json_v2(const membrane_plan_v2_result_t &res)
+static void	render_json_v2(const membrane_plan_v2_result_t &res,
+				const s_plan_opts &opts)
 {
-	printf("%s\n", plan_v2_json(res).dump().c_str());
+	json	j = plan_v2_json(res);
+
+	if (!opts.budget_source.empty())
+		j["budget"] = {{"source", opts.budget_source},
+			{"host_bytes", opts.ram_budget ? json(opts.ram_budget)
+				: json(nullptr)},
+			{"device_bytes", opts.vram_budget ? json(opts.vram_budget)
+				: json(nullptr)},
+			{"applied_as", "caps available host RAM / free VRAM given to "
+				"Planner v2"}};
+	printf("%s\n", j.dump().c_str());
 }
 
 static void	render_human_v2(const membrane_plan_v2_result_t &res);
@@ -766,7 +830,7 @@ static int	render_plan_result(const membrane_plan_v2_result_t &res,
 	if (opts.runtime.empty())
 	{
 		if (want_json)
-			render_json_v2(res);
+			render_json_v2(res, opts);
 		else if (opts.verbose)
 			render_human_v2(res);
 		else
@@ -879,8 +943,10 @@ static void	render_concise_v2(const membrane_plan_v2_result_t &res,
 		? "" : membrane_ui_paint(MEMBRANE_UI_DIM, install_note).c_str());
 	if (!res.feasible)
 		printf("  %-9s %s %s\n", "Fit", membrane_ui_sym_err().c_str(),
-			membrane_ui_paint(MEMBRANE_UI_ERR, "No: this model is not "
-				"expected to fit this computer").c_str());
+			membrane_ui_paint(MEMBRANE_UI_ERR, opts.budget_source.empty()
+				? "No: this model is not expected to fit this computer"
+				: "No: this model is not expected to fit inside the budget")
+				.c_str());
 	else if (p.decisions.has_decisions)
 		printf("  %-9s %s %s\n", "Fit", membrane_ui_sym_ok().c_str(),
 			membrane_ui_paint(MEMBRANE_UI_OK, "Yes: expected to fit").c_str());
@@ -899,6 +965,12 @@ static void	render_concise_v2(const membrane_plan_v2_result_t &res,
 		printf("  %-9s CPU only (no GPU detected); %s RAM\n", "Hardware",
 			p.hardware.host_available_known ? gib_label(
 				p.hardware.host_total_bytes).c_str() : "unknown");
+	if (!opts.budget_source.empty())
+		printf("  %-9s RAM %s, VRAM %s (from %s; the plan must fit inside "
+			"it)\n", "Budget", opts.ram_budget
+				? gib_label(opts.ram_budget).c_str() : "no limit",
+			opts.vram_budget ? gib_label(opts.vram_budget).c_str()
+				: "no limit", opts.budget_source.c_str());
 	if (p.decisions.has_decisions)
 	{
 		std::string	layers = p.decisions.gpu_layers == 0 ? "CPU only"
@@ -1109,6 +1181,8 @@ static bool	resolve_installed_model_v2(const std::string &name,
 	membrane_host_meminfo_t		meminfo;
 
 	membrane_read_host_meminfo(&meminfo);
+	if (meminfo.ok)
+		apply_plan_budget(opts, &meminfo.available_bytes, NULL);
 
 	membrane_gpu_device_info_t		devices[MEMBRANE_GPU_MAX_DEVICES];
 	size_t							n_devices
@@ -1122,6 +1196,7 @@ static bool	resolve_installed_model_v2(const std::string &name,
 	{
 		device_free_bytes = devices[gpu_index].memory_free;
 		device_total_bytes = devices[gpu_index].memory_total;
+		apply_plan_budget(opts, NULL, &device_free_bytes);
 	}
 
 	membrane_catalog_t	cat = membrane_catalog_load();
@@ -1274,6 +1349,8 @@ static int	plan_catalog_only_model_v2(const membrane_catalog_family_t &fam,
 	hw.host_total_bytes = meminfo.total_bytes;
 	hw.host_available_bytes = meminfo.available_bytes;
 	hw.host_available_known = meminfo.ok;
+	if (meminfo.ok)
+		apply_plan_budget(opts, &hw.host_available_bytes, NULL);
 
 	std::vector<membrane_variant_fit_t>	considered;
 

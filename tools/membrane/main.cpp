@@ -23,6 +23,7 @@
 #include "observe_cmd.h"
 #include "advise_cmd.h"
 #include "adaptive_cmd.h"
+#include "workload_cmd.h"
 #include "ui.h"
 #include "dashboard_cmd.h"
 #include "models_cmd.h"
@@ -67,7 +68,9 @@ static void	print_usage(FILE *out)
 	fprintf(out, "Pick a runtime:                 run MODEL   runtime "
 		"list|inspect\n");
 	fprintf(out, "Serve to apps:                  serve | service ... "
-		"(OpenAI-compatible API, loopback only)\n\n");
+		"(OpenAI-compatible API, loopback only)\n");
+	fprintf(out, "Share it between apps:          budget   profile   "
+		"workloads\n\n");
 	fprintf(out, "Human output is the default; add --json for machines and "
 		"--verbose for every detail. Docs: docs/quickstart.md, "
 		"docs/cli-reference.md\n\n");
@@ -114,6 +117,13 @@ static void	print_usage(FILE *out)
 	fprintf(out, "  membrane apply                     MUTATING, dry-run by "
 		"default: shows what advice could be applied; --yes applies it "
 		"(see apply options)\n");
+	fprintf(out, "  membrane budget [status|set|clear]  resource budget for "
+		"the server: RAM/VRAM limits on MEMBRANE's own estimated use\n");
+	fprintf(out, "  membrane profile [list|show|use|add|add-client]\n"
+		"                                     workload profiles (priority, "
+		"queue, concurrency) and client keys\n");
+	fprintf(out, "  membrane workloads                 what the running server "
+		"is doing now: running, queued, reserved\n");
 	fprintf(out, "  membrane adaptive status|enable|disable\n"
 		"                                     OPT-IN bounded runtime "
 		"adaptation (off by default; see adaptive options)\n");
@@ -374,6 +384,12 @@ static int	membrane_main(int argc, char **argv)
 		std::vector<std::string>	run_args(args.begin() + 1, args.end());
 
 		return (membrane_run_cmd_dispatch(run_args, want_json));
+	}
+	if (args[0] == "budget" || args[0] == "profile" || args[0] == "workloads")
+	{
+		std::vector<std::string>	wl_args(args.begin() + 1, args.end());
+
+		return (membrane_workload_cmd_dispatch(args[0], wl_args, want_json));
 	}
 	if (args[0] == "adaptive")
 	{

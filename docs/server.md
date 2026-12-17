@@ -86,8 +86,28 @@ Then point any OpenAI-compatible client at `http://127.0.0.1:8642/v1`.
   uses), never a static list. See `docs/api-v1-stability.md` for the
   frozen contract this and every other endpoint here now falls under.
 
+- `GET /membrane/v1/workloads` (v1.3, read-only) — budget, reservations,
+  scheduler state (running/queued with waiting reasons), profiles, client
+  names (never keys or hashes) and the last 32 admission decisions
+  (never prompt or output text). Backs `membrane workloads` and
+  `membrane budget status`. See [resource-budgets.md](resource-budgets.md)
+  and [workload-profiles.md](workload-profiles.md).
+
 `POST /v1/completions` (the raw-prompt, non-chat endpoint) is not
 implemented this phase.
+
+### Workload headers (v1.3)
+
+| Header | Meaning |
+|---|---|
+| `Authorization: Bearer <key>` | a key created with `membrane profile add-client` selects that client's profile. Any other value (OpenAI SDKs always send one) is treated as anonymous, as in v1.2. |
+| `X-Membrane-Profile: NAME` | run under NAME. Allowed only if NAME's priority is not higher than the caller's own profile; otherwise `403 PROFILE_NOT_ALLOWED`. |
+| `X-Membrane-Deadline-Ms: N` | give up N ms (1–3600000) from now: `503 DEADLINE_EXCEEDED` if still queued, or generation is stopped at the next token. |
+
+Every response carries `X-Membrane-Profile` (the profile actually used),
+and non-streaming responses add `membrane.admission`: profile, why that
+profile, how long the request queued, the budget check (requested,
+already reserved, limit) and the memory estimate with its provenance.
 
 ## `POST /v1/chat/completions`
 
@@ -419,7 +439,11 @@ switch succeed. `scripts/verify-multi-model-residency.py`,
 `pinned`/`evictable`/`state` per resident slot; `resident_model_limit`
 is the real, current `MEMBRANE_MAX_RESIDENT_MODELS` value.
 
-### Concurrent decode (Mega Phase E, PR E1)
+### Concurrent decode (Mega Phase E, PR E1; scheduling v1.3)
+
+v1.3: waiting requests are no longer served first-come-first-served but
+by profile priority with aging (see [workload-profiles.md](workload-profiles.md#scheduling)); the
+global bound below and everything else in this section are unchanged.
 
 Requests against the SAME already-loaded model now decode CONCURRENTLY,
 up to a bounded limit (`MEMBRANE_MAX_CONCURRENT_DECODE`, default 2 —
@@ -541,6 +565,14 @@ SSE `data: {"error": {...}}` event — see "Streaming" above.
 | 400 | `UNSUPPORTED_SCHEMA` | the `json_schema` uses a keyword or shape outside the supported subset (v1.3, see structured-output.md) |
 | 400 | `SCHEMA_TOO_COMPLEX` | the `json_schema` exceeds a size, depth, property, item or length limit (v1.3) |
 | 400 | `UNSUPPORTED_STREAMING_RESPONSE_FORMAT` | `json_object`/`json_schema` was combined with `stream: true` (v1.3: the output is validated as a whole before it is returned) |
+| 400 | `UNKNOWN_PROFILE` | `X-Membrane-Profile` names no configured profile (v1.3) |
+| 403 | `PROFILE_NOT_ALLOWED` | the requested profile has a higher priority than the caller's own; needs a client key (v1.3) |
+| 400 | `MAX_TOKENS_EXCEEDS_PROFILE` | `max_tokens` is above the profile's `max_tokens_cap` (never silently reduced) (v1.3) |
+| 429 | `WORKLOAD_QUEUE_FULL` | the profile's bounded queue is full; `Retry-After: 1` (v1.3) |
+| 503 | `RESOURCE_BUDGET_EXCEEDED` | the request (or the model load) does not fit the configured budget even when nothing else runs; no `Retry-After` (v1.3) |
+| 503 | `DEADLINE_EXCEEDED` | `X-Membrane-Deadline-Ms` passed while queued, while waiting for budget headroom, or during generation (v1.3) |
+| 503 | `WORKLOAD_CONFIG_INVALID` | `budget.json` or `workloads.json` exists but is invalid; requests are refused rather than run without the intended limits (v1.3) |
+| 503 | `SERVER_SHUTTING_DOWN` | the server stopped while the request was queued (v1.3) |
 | 500 | `GRAMMAR_COMPILE_FAILED` | the generated grammar could not be loaded (v1.3; indicates a MEMBRANE bug, never a silent unconstrained run) |
 | 500 | `STRUCTURED_OUTPUT_INVALID` | a complete constrained output failed the independent post-generation check, e.g. a duplicate key in `json_object` mode (v1.3) |
 | 400 | `CTX_TOO_SMALL_FOR_PROMPT` | the prompt is far larger (raw byte length, a cheap pre-tokenization check) than the model's own real maximum context — rejected before an expensive real tokenization attempt (PR D8, Section 15: a real, disclosed PR D7 finding that an extremely oversized prompt could make the server unresponsive for minutes on a memory-constrained host, root-caused and fixed this phase) |
