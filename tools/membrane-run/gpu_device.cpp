@@ -71,6 +71,22 @@ int	membrane_gpu_backend_available(void)
 	return (llama_supports_gpu_offload() ? 1 : 0);
 }
 
+int	membrane_gpu_preferred_index(const membrane_gpu_device_info_t *devices,
+		size_t n_devices)
+{
+	size_t	i;
+
+	if (devices == NULL)
+		return (-1);
+	for (i = 0; i < n_devices; ++i)
+		if (devices[i].type == MEMBRANE_DEV_TYPE_GPU)
+			return ((int)i);
+	for (i = 0; i < n_devices; ++i)
+		if (devices[i].type == MEMBRANE_DEV_TYPE_IGPU)
+			return ((int)i);
+	return (-1);
+}
+
 size_t	membrane_gpu_list_devices(membrane_gpu_device_info_t *out,
 			size_t max_out)
 {

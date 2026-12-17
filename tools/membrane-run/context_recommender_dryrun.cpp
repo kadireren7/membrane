@@ -103,13 +103,7 @@ int	main(int argc, char **argv)
 		return (1);
 	}
 	n_devices = membrane_gpu_list_devices(devices, MEMBRANE_GPU_MAX_DEVICES);
-	for (i = 0; i < n_devices; ++i)
-		if (devices[i].type == MEMBRANE_DEV_TYPE_GPU
-			|| devices[i].type == MEMBRANE_DEV_TYPE_IGPU)
-		{
-			gpu_index = (int)i;
-			break ;
-		}
+	gpu_index = membrane_gpu_preferred_index(devices, n_devices);
 
 	membrane_ctxrec_request_t	req;
 	membrane_ctxrec_result_t	res;

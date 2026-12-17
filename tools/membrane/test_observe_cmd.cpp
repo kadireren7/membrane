@@ -567,6 +567,27 @@ static void	test_no_gpu(void)
 	TEST_ASSERT(s->gpu_device_count.value == 2
 		&& strcmp(s->gpu_device_name.value, "Vulkan0") == 0,
 		"first GPU chosen, both counted");
+
+	/* Stability audit (2026-12): an iGPU enumerated BEFORE a discrete GPU
+	 * (real order on a Ryzen 7 260 + RTX 5060 laptop under Vulkan) must
+	 * not be the one observed -- the runtime decodes on the discrete GPU. */
+	in = full_inputs();
+	in.devices.clear();
+	in.devices.push_back(device("CPU", MEMBRANE_DEV_TYPE_CPU, 1, 1));
+	in.devices.push_back(device("Vulkan0", MEMBRANE_DEV_TYPE_IGPU, 8, 8));
+	in.devices.push_back(device("Vulkan1", MEMBRANE_DEV_TYPE_GPU, 8, 7));
+	s = build(in);
+	TEST_ASSERT(s->gpu_device_count.value == 2
+		&& strcmp(s->gpu_device_name.value, "Vulkan1") == 0,
+		"discrete GPU preferred over an earlier-enumerated iGPU");
+	TEST_ASSERT(membrane_gpu_preferred_index(in.devices.data(),
+		in.devices.size()) == 2, "preferred index is the discrete GPU");
+	in.devices.pop_back();
+	TEST_ASSERT(membrane_gpu_preferred_index(in.devices.data(),
+		in.devices.size()) == 1, "iGPU used when it is the only GPU");
+	in.devices.pop_back();
+	TEST_ASSERT(membrane_gpu_preferred_index(in.devices.data(),
+		in.devices.size()) == -1, "no GPU -> -1");
 }
 
 /* H: no configured model -> model/planner fields unknown with reasons,

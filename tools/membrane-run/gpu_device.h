@@ -62,6 +62,17 @@ size_t	membrane_gpu_list_devices(membrane_gpu_device_info_t *out,
 size_t	membrane_gpu_match_device(const membrane_gpu_device_info_t *devices,
 			size_t n_devices, const char *query, size_t *out_index);
 
+/* Index of the GPU the runtime uses when no --device is given: the first
+ * discrete GPU, else the first integrated one, else -1. Same rule as
+ * membrane_select_gpu_device() (runtime_session.cpp) and llama.cpp's own
+ * default. Planner/observe code must use this, never "the first GPU in
+ * enumeration order" -- on a laptop with an iGPU and a dGPU the iGPU is
+ * often enumerated first (stability audit, 2026-12: Radeon 780M before an
+ * RTX 5060 under Vulkan), which made `membrane plan` size the model
+ * against the iGPU's shared memory while inference ran on the dGPU. */
+int		membrane_gpu_preferred_index(const membrane_gpu_device_info_t *devices,
+			size_t n_devices);
+
 # define MEMBRANE_GPU_ARCH_NAME_MAX	64
 
 typedef struct s_membrane_gpu_model_estimate

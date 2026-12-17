@@ -203,11 +203,7 @@ static uint64_t	real_kv_bytes(int32_t n_head, int32_t n_embd,
 static int	find_gpu_device_index(const membrane_gpu_device_info_t *devices,
 				size_t n_devices)
 {
-	for (size_t i = 0; i < n_devices; ++i)
-		if (devices[i].type == MEMBRANE_DEV_TYPE_GPU
-			|| devices[i].type == MEMBRANE_DEV_TYPE_IGPU)
-			return ((int)i);
-	return (-1);
+	return (membrane_gpu_preferred_index(devices, n_devices));
 }
 
 /* Best-effort, exact-match-only quant identification for an already-
@@ -852,10 +848,35 @@ static void	render_concise_v2(const membrane_plan_v2_result_t &res,
 	const membrane_plan_t	&p = res.has_selected
 			? res.candidates[res.selected_index] : res.candidates[0];
 
+	/* Stability audit (2026-12): when the model IS installed but the plan
+	 * selects a different (larger) catalog variant, the old header said
+	 * "(not installed: catalog metadata only)" -- wrong, and alarming next
+	 * to a model the user just installed. Say which variant is installed
+	 * and that the suggested one would be a download. */
+	const membrane_plan_t	*installed_cand = NULL;
+
+	for (size_t k = 0; k < res.candidate_count; ++k)
+		if (res.candidates[k].identity.installed)
+		{
+			installed_cand = &res.candidates[k];
+			break ;
+		}
+	std::string	install_note;
+
+	if (p.identity.installed)
+		install_note = "";
+	else if (installed_cand != NULL)
+		install_note = std::string("  (installed: ")
+			+ (installed_cand->identity.variant_known
+				? installed_cand->identity.variant : "local file")
+			+ "; the plan below is for "
+			+ (p.identity.variant_known ? p.identity.variant : "another variant")
+			+ ", a separate download)";
+	else
+		install_note = "  (not installed: catalog metadata only)";
 	printf("%s%s\n\n", membrane_ui_paint(MEMBRANE_UI_BOLD,
-			p.identity.display_name).c_str(), p.identity.installed
-		? "" : membrane_ui_paint(MEMBRANE_UI_DIM, "  (not installed: "
-			"catalog metadata only)").c_str());
+			p.identity.display_name).c_str(), install_note.empty()
+		? "" : membrane_ui_paint(MEMBRANE_UI_DIM, install_note).c_str());
 	if (!res.feasible)
 		printf("  %-9s %s %s\n", "Fit", membrane_ui_sym_err().c_str(),
 			membrane_ui_paint(MEMBRANE_UI_ERR, "No: this model is not "

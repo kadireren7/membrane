@@ -78,11 +78,8 @@ void	membrane_observe_build_gpu_fields(bool gpu_enumerated,
 	for (size_t i = 0; i < devices.size(); ++i)
 		if (devices[i].type == MEMBRANE_DEV_TYPE_GPU
 			|| devices[i].type == MEMBRANE_DEV_TYPE_IGPU)
-		{
-			if (gpu_index < 0)
-				gpu_index = (int)i;
 			n_gpu++;
-		}
+	gpu_index = membrane_gpu_preferred_index(devices.data(), devices.size());
 	membrane_obs_u64_set(&s->gpu_device_count, n_gpu,
 		MEMBRANE_OBS_PROV_MEASURED, src);
 	if (gpu_index < 0)
