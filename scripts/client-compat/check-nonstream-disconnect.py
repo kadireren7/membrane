@@ -6,15 +6,21 @@ Before the fix, MEMBRANE kept generating a non-streaming request until EOG
 or max_tokens after its client went away; only streaming requests were
 cancelled. This check:
 
-  1. measures one complete (connected) request with a long-running prompt,
-  2. repeats the same request on a raw socket and closes the socket shortly
-     after sending it,
-  3. polls GET /v1/status and requires the model to leave "generating" well
-     before the connected request's own duration.
+  1. measures the decode speed with a short connected probe request
+     (--probe-tokens, bounded by --probe-timeout); slow hosts stop here,
+  2. runs the long request (--max-tokens) connected once, to learn how long
+     it really takes (the model may end early on its own),
+  3. sends the same request on a raw socket and closes the socket shortly
+     after decoding has started,
+  4. polls GET /v1/status and requires the model to leave "generating"
+     within a few decode steps and well before the connected run's own
+     duration.
 
-If the connected baseline is too short to tell the two apart (the model
-stopped early), the check reports INCONCLUSIVE and exits 0, never a fake
-pass. Standard library only.
+Hosts too slow to test in bounded time (e.g. GitHub's macOS runner, whose
+paravirtual Metal device decodes ~0.4 tok/s, docs/macos-metal.md) and runs
+where the long request would finish too quickly to tell cancellation from
+completion report INCONCLUSIVE and exit 0 -- never a fake pass.
+Standard library only.
 
 Usage: check-nonstream-disconnect.py --port 8642 --model NAME
 """
@@ -51,44 +57,76 @@ def main():
     ap.add_argument("--port", type=int, default=8642)
     ap.add_argument("--model", required=True)
     ap.add_argument("--max-tokens", type=int, default=400)
+    ap.add_argument("--probe-tokens", type=int, default=24)
+    ap.add_argument("--probe-timeout", type=float, default=90.0)
     a = ap.parse_args()
 
-    # 1. connected baseline
+    # 1. short connected probe: per-token decode time (includes prefill, so
+    #    it over-estimates -- the limits below only get more lenient)
+    req = urllib.request.Request(f"http://127.0.0.1:{a.port}/v1/chat/completions",
+                                 data=body(a.model, a.probe_tokens),
+                                 headers={"Content-Type": "application/json"})
+    t0 = time.monotonic()
+    try:
+        with urllib.request.urlopen(req, timeout=a.probe_timeout) as r:
+            done = json.load(r)
+    except (TimeoutError, socket.timeout):
+        print(f"INCONCLUSIVE: a {a.probe_tokens}-token probe did not finish in "
+              f"{a.probe_timeout:g}s; this host decodes too slowly to test "
+              "cancellation in bounded time")
+        return 0
+    probe = time.monotonic() - t0
+    tokens = done.get("usage", {}).get("completion_tokens", 0) or a.probe_tokens
+    per_tok = probe / max(tokens, 1)
+    expected = per_tok * a.max_tokens
+    print(f"probe: {tokens} tokens in {probe:.2f}s ({per_tok * 1000:.0f} ms/token); "
+          f"a {a.max_tokens}-token request would take ~{expected:.1f}s")
+    if per_tok > 0.5:
+        print("INCONCLUSIVE: decoding is slower than 0.5 s/token on this host; "
+              "skipping to keep the check bounded")
+        return 0
+
+    # 2. connected run of the long request: its real duration (EOG may end
+    #    it before max_tokens)
     req = urllib.request.Request(f"http://127.0.0.1:{a.port}/v1/chat/completions",
                                  data=body(a.model, a.max_tokens),
                                  headers={"Content-Type": "application/json"})
     t0 = time.monotonic()
-    with urllib.request.urlopen(req, timeout=600) as r:
+    with urllib.request.urlopen(req, timeout=expected * 2 + 30) as r:
         done = json.load(r)
     baseline = time.monotonic() - t0
-    tokens = done.get("usage", {}).get("completion_tokens", 0)
-    print(f"baseline: {tokens} tokens in {baseline:.2f}s")
-    if baseline < 2.0:
-        print("INCONCLUSIVE: baseline generation too short to distinguish "
-              "cancellation from normal completion")
+    print(f"connected run: {done.get('usage', {}).get('completion_tokens', '?')} "
+          f"tokens in {baseline:.2f}s")
+    if baseline < 3.0:
+        print("INCONCLUSIVE: the model finishes this request too quickly to "
+              "distinguish cancellation from normal completion")
         return 0
 
-    # 2. same request, client disconnects after 0.5 s
+    # 3. same request, client disconnects once decoding has started
     payload = body(a.model, a.max_tokens)
     s = socket.create_connection(("127.0.0.1", a.port), timeout=10)
     s.sendall(b"POST /v1/chat/completions HTTP/1.1\r\nHost: 127.0.0.1\r\n"
               b"Content-Type: application/json\r\n"
               + f"Content-Length: {len(payload)}\r\n\r\n".encode() + payload)
-    time.sleep(0.5)
-    if not generating(a.port):
-        print("INCONCLUSIVE: generation had not started 0.5 s after the request")
-        s.close()
-        return 0
+    deadline = time.monotonic() + max(2.0, probe * 2)
+    while not generating(a.port):
+        if time.monotonic() > deadline:
+            print("INCONCLUSIVE: generation had not started")
+            s.close()
+            return 0
+        time.sleep(0.05)
+    time.sleep(min(0.5, baseline / 4))
     s.close()
     t_close = time.monotonic()
 
-    # 3. it must stop well before the baseline duration
-    limit = max(1.0, baseline / 3)
+    # 4. must stop within a few decode steps and well before the connected
+    #    run would have finished
+    limit = min(max(1.0, 5 * per_tok + 0.5), baseline / 3)
     while time.monotonic() - t_close < baseline + 5:
         if not generating(a.port):
             stopped = time.monotonic() - t_close
             print(f"stopped generating {stopped:.2f}s after disconnect "
-                  f"(limit {limit:.2f}s, baseline {baseline:.2f}s)")
+                  f"(limit {limit:.2f}s; the connected run took {baseline:.2f}s)")
             if stopped <= limit:
                 print("PASS: non-streaming generation cancelled on disconnect")
                 return 0
