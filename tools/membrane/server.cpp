@@ -202,6 +202,103 @@ static void	send_json_error(httplib::Response &res, int status,
 }
 
 /*
+ * Stability audit (2026-12), browser-facing hardening. This server has
+ * no authentication and is meant to be reachable only by local programs.
+ * Two browser paths reached it anyway (both confirmed against v1.2.0):
+ *
+ *  1. DNS rebinding: a page on attacker.example re-resolves its own name
+ *     to 127.0.0.1 and becomes same-origin with this server; the only
+ *     trace is the Host header ("attacker.example:8642"), which was never
+ *     checked. When bound to loopback, only loopback host names are
+ *     accepted now (421 otherwise).
+ *  2. Blind cross-site POSTs: a page on any origin can send a "simple"
+ *     request (Content-Type text/plain, form, multipart) without a CORS
+ *     preflight. It cannot read the reply, but it could run inference or
+ *     activate/unload/pin models. A request that carries a non-loopback
+ *     Origin and a body that is not application/json is refused (403).
+ *     A browser page cannot send application/json cross-origin without a
+ *     preflight, and this server answers no preflight, so web pages are
+ *     shut out while SDKs, curl and extensions with host permissions
+ *     (which send application/json) keep working.
+ */
+static std::string	lower_ascii(std::string s)
+{
+	for (char &c : s)
+		c = (char)tolower((unsigned char)c);
+	return (s);
+}
+
+/* "localhost", "127.0.0.1", "[::1]", each with an optional ":port". */
+static bool	is_loopback_authority(const std::string &authority)
+{
+	std::string	host = lower_ascii(authority);
+	size_t		colon = host.rfind(':');
+
+	if (colon != std::string::npos && host.find(']', colon) == std::string::npos)
+	{
+		std::string	port = host.substr(colon + 1);
+
+		if (port.empty() || port.find_first_not_of("0123456789") != std::string::npos)
+			return (false);
+		host = host.substr(0, colon);
+	}
+	return (host == "localhost" || host == "127.0.0.1" || host == "[::1]");
+}
+
+static bool	is_loopback_origin(const std::string &origin)
+{
+	std::string	o = lower_ascii(origin);
+	size_t		sep = o.find("://");
+
+	if (sep == std::string::npos)
+		return (false);
+	std::string	scheme = o.substr(0, sep);
+
+	if (scheme != "http" && scheme != "https")
+		return (false);
+	return (is_loopback_authority(o.substr(sep + 3)));
+}
+
+static bool	is_json_content_type(const std::string &content_type)
+{
+	std::string	ct = lower_ascii(content_type);
+	size_t		semi = ct.find(';');
+
+	if (semi != std::string::npos)
+		ct = ct.substr(0, semi);
+	while (!ct.empty() && (ct.back() == ' ' || ct.back() == '\t'))
+		ct.pop_back();
+	return (ct == "application/json");
+}
+
+/* Returns 0 to let the request through, otherwise the HTTP status to
+ * refuse it with (and *code / *why for the JSON error body). */
+int	membrane_server_browser_guard(const std::string &host_header,
+		const std::string &origin_header, const std::string &method,
+		const std::string &content_type, bool loopback_only,
+		std::string *code, std::string *why)
+{
+	if (loopback_only && !host_header.empty()
+		&& !is_loopback_authority(host_header))
+	{
+		*code = "MISDIRECTED_HOST";
+		*why = "this server only answers requests addressed to localhost, "
+			"127.0.0.1 or [::1]";
+		return (421);
+	}
+	if (!origin_header.empty() && !is_loopback_origin(origin_header)
+		&& method != "GET" && method != "HEAD"
+		&& !is_json_content_type(content_type))
+	{
+		*code = "CROSS_ORIGIN_REFUSED";
+		*why = "cross-origin browser requests are not accepted; send the "
+			"body as application/json from a local program";
+		return (403);
+	}
+	return (0);
+}
+
+/*
  * Mega Phase E, PR E2, Section 10-12 of the task: ONE resident-model
  * slot. Everything that used to be the single, global "the loaded
  * model" fields on s_membrane_server_model_state (see PR E1's own
@@ -2590,6 +2687,29 @@ int	membrane_server_run(const membrane_server_options_t &opts)
 	 * this: a second instance now correctly fails with EADDRINUSE. */
 	svr.set_socket_options([](socket_t sock)
 		{ httplib::set_socket_opt(sock, SOL_SOCKET, SO_REUSEADDR, 1); });
+
+	/* Stability audit (2026-12): see membrane_server_browser_guard(). */
+	svr.set_payload_max_length(MEMBRANE_SERVER_MAX_BODY_BYTES);
+	{
+		const bool	loopback_only = (bind == "127.0.0.1" || bind == "localhost");
+
+		svr.set_pre_routing_handler([loopback_only](const httplib::Request &rq,
+				httplib::Response &rs)
+			{
+				std::string	code;
+				std::string	why;
+				int			status = membrane_server_browser_guard(
+						rq.get_header_value("Host"),
+						rq.get_header_value("Origin"), rq.method,
+						rq.get_header_value("Content-Type"), loopback_only,
+						&code, &why);
+
+				if (status == 0)
+					return (httplib::Server::HandlerResponse::Unhandled);
+				send_json_error(rs, status, code, why);
+				return (httplib::Server::HandlerResponse::Handled);
+			});
+	}
 
 	svr.Get("/health", handle_health);
 	svr.Get("/v1/models", [&](const httplib::Request &rq,

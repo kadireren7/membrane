@@ -14,6 +14,25 @@ What MEMBRANE does and does not protect, in one page. (Vulnerability reports:
   cannot read responses. No wildcard origin is, or may be, added. A browser
   integration would need an origin allowlist **and** a token, explicitly
   opted into.
+* **Browser pages are refused** (since the 2026-12 stability audit). "No CORS"
+  stops a page from *reading* replies, but two paths still let a web page
+  *reach* the server, and both were confirmed against v1.2.0:
+  * *DNS rebinding.* A page re-resolves its own host name to 127.0.0.1 and
+    becomes same-origin. While bound to loopback, the server now answers only
+    requests whose `Host` is `localhost`, `127.0.0.1` or `[::1]` (any port);
+    any other name gets **421 `MISDIRECTED_HOST`**. After
+    `--allow-non-loopback` this check is off, because LAN clients use other
+    names.
+  * *Blind cross-site POSTs.* A page can send a "simple" request (`text/plain`,
+    form or multipart body) with no preflight and so could run inference or
+    activate/unload models without seeing the reply. A non-GET request whose
+    `Origin` is not a loopback origin and whose body is not
+    `application/json` now gets **403 `CROSS_ORIGIN_REFUSED`**. Pages cannot
+    send `application/json` cross-origin without a preflight, which this
+    server never answers. SDKs, curl and browser extensions with host
+    permissions send JSON and are unaffected.
+* **Request bodies are capped at 8 MiB** (`413` above that, before parsing);
+  cpp-httplib's own default was 100 MiB.
 * **No cloud, no credentials.** MEMBRANE never sends prompts or data to a
   remote service and stores no secrets. Downloads are HTTPS-only with SHA-256
   verification against the catalog.

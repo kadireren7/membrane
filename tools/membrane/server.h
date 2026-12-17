@@ -57,4 +57,19 @@ int	membrane_server_run(const membrane_server_options_t &opts);
  * signal-handler context beyond the atomic store itself. */
 void	membrane_server_request_stop(void);
 
+/* Largest request body the server reads (cpp-httplib's own default is
+ * 100 MiB). 8 MiB is far above any prompt that fits a supported context
+ * window, even JSON-escaped; larger bodies get 413 before parsing. */
+#define MEMBRANE_SERVER_MAX_BODY_BYTES (8u * 1024u * 1024u)
+
+/* Pure request guard used by the pre-routing handler (exposed for unit
+ * tests). Returns 0 to accept, else the HTTP status to refuse with:
+ * 421 for a non-loopback Host while bound to loopback (DNS rebinding),
+ * 403 for a non-GET request with a non-loopback Origin whose body is not
+ * application/json (blind cross-site POST). */
+int	membrane_server_browser_guard(const std::string &host_header,
+		const std::string &origin_header, const std::string &method,
+		const std::string &content_type, bool loopback_only,
+		std::string *code, std::string *why);
+
 #endif

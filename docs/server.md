@@ -532,6 +532,10 @@ SSE `data: {"error": {...}}` event — see "Streaming" above.
 | 503 | `MODEL_SWITCH_BUSY` | a switch to a different model was requested, but a request against the currently-loaded model is still decoding and didn't drain within a bounded (~5s) wait (PR E1) — the current model is left fully intact and still serving; retry shortly |
 | 503 | `RESIDENCY_EXHAUSTED` | multi-model residency (PR E2): every resident slot is either pinned or actively generating, so no slot is available to load a not-yet-resident model — see "Multi-model residency" above |
 | 409 | `MODEL_NOT_RESIDENT` | multi-model residency (PR E2): `POST /membrane/v1/models/pin`/`.../unpin` (and, Milestone J, `.../unload`) was called for a model that is not currently resident — these only apply to an already-loaded model |
+| 421 | `MISDIRECTED_HOST` | stability audit (2026-12): while bound to loopback, the request's `Host` was not `localhost`, `127.0.0.1` or `[::1]` — the DNS-rebinding signature (see docs/security-model.md); applies to every route |
+| 403 | `CROSS_ORIGIN_REFUSED` | stability audit (2026-12): a non-GET request carried a non-loopback `Origin` and a body that is not `application/json` — a blind cross-site browser POST; applies to every route |
+| 413 | (no JSON body) | the request body exceeded 8 MiB (the server.h body cap), refused before parsing |
+| 499 | (no body) | stability audit (2026-12): a non-streaming client disconnected; generation was cancelled. Nobody receives this status, it only appears in server-side accounting |
 | 409 | `MODEL_PINNED` | Milestone J: `POST /membrane/v1/models/unload` named a pinned model — never unloaded silently; unpin it first |
 | 409 | `MODEL_BUSY` | Milestone J: `POST /membrane/v1/models/unload` named a model with a generation in flight — refused, never waited on; retry once it is idle |
 
