@@ -271,6 +271,87 @@ static void	test_pin_invalid_request_shape(void)
 		"a pin request with no \"model\" field returns 400");
 }
 
+
+/* Stability audit (2026-12): browser-facing guard (DNS rebinding and
+ * blind cross-site POSTs) -- pure function first, then over real HTTP. */
+static void	test_browser_guard_pure(void)
+{
+	std::string	c;
+	std::string	w;
+
+	TEST_ASSERT(membrane_server_browser_guard("127.0.0.1:8642", "", "POST",
+		"application/json", true, &c, &w) == 0, "loopback IPv4 host accepted");
+	TEST_ASSERT(membrane_server_browser_guard("LOCALHOST:8642", "", "GET", "",
+		true, &c, &w) == 0, "localhost accepted case-insensitively");
+	TEST_ASSERT(membrane_server_browser_guard("[::1]:8642", "", "GET", "",
+		true, &c, &w) == 0, "IPv6 loopback accepted");
+	TEST_ASSERT(membrane_server_browser_guard("", "", "GET", "", true, &c, &w)
+		== 0, "missing Host (HTTP/1.0 client) accepted");
+	TEST_ASSERT(membrane_server_browser_guard("evil.example:8642", "", "GET",
+		"", true, &c, &w) == 421, "rebinding host refused while loopback-only");
+	TEST_ASSERT(c == "MISDIRECTED_HOST", "421 carries MISDIRECTED_HOST");
+	TEST_ASSERT(membrane_server_browser_guard("localhost.evil.example", "",
+		"GET", "", true, &c, &w) == 421, "suffix trick refused");
+	TEST_ASSERT(membrane_server_browser_guard("127.0.0.1:x", "", "GET", "",
+		true, &c, &w) == 421, "non-numeric port refused");
+	TEST_ASSERT(membrane_server_browser_guard("lan-box:8642", "", "GET", "",
+		false, &c, &w) == 0, "any host accepted after explicit non-loopback opt-in");
+	TEST_ASSERT(membrane_server_browser_guard("127.0.0.1:8642",
+		"https://evil.example", "POST", "text/plain", true, &c, &w) == 403,
+		"cross-site text/plain POST refused");
+	TEST_ASSERT(c == "CROSS_ORIGIN_REFUSED", "403 carries CROSS_ORIGIN_REFUSED");
+	TEST_ASSERT(membrane_server_browser_guard("127.0.0.1:8642", "null", "POST",
+		"application/x-www-form-urlencoded", true, &c, &w) == 403,
+		"opaque (null) origin form POST refused");
+	TEST_ASSERT(membrane_server_browser_guard("127.0.0.1:8642",
+		"chrome-extension://abc", "POST", "application/json; charset=utf-8",
+		true, &c, &w) == 0, "JSON body with foreign origin accepted (needs preflight from pages)");
+	TEST_ASSERT(membrane_server_browser_guard("127.0.0.1:8642",
+		"http://localhost:3000", "POST", "text/plain", true, &c, &w) == 0,
+		"loopback origin accepted");
+	TEST_ASSERT(membrane_server_browser_guard("127.0.0.1:8642",
+		"https://evil.example", "GET", "", true, &c, &w) == 0,
+		"cross-site GET passes (reply unreadable without CORS)");
+}
+
+static void	test_browser_guard_http(void)
+{
+	httplib::Client	cli("127.0.0.1", TEST_PORT);
+
+	{
+		httplib::Headers	h = {{"Host", "attacker.example:8642"}};
+		auto				res = cli.Get("/v1/models", h);
+
+		TEST_ASSERT(res != nullptr, "got an HTTP response");
+		TEST_ASSERT(res->status == 421, "rebinding Host gets 421 over HTTP");
+		TEST_ASSERT(res->get_header_value("Access-Control-Allow-Origin").empty(),
+			"no CORS header on refusal");
+	}
+	{
+		httplib::Headers	h = {{"Origin", "https://evil.example"}};
+		auto				res = cli.Post("/membrane/v1/models/unload", h,
+				"{\"model\":\"x\"}", "text/plain");
+
+		TEST_ASSERT(res != nullptr, "got an HTTP response");
+		TEST_ASSERT(res->status == 403, "blind cross-site POST to a control "
+			"endpoint gets 403 over HTTP");
+	}
+	{
+		auto	res = cli.Get("/health");
+
+		TEST_ASSERT(res != nullptr && res->status == 200,
+			"ordinary loopback request still served");
+	}
+	{
+		std::string	big(MEMBRANE_SERVER_MAX_BODY_BYTES + 1024, 'a');
+		auto		res = cli.Post("/v1/chat/completions", big,
+				"application/json");
+
+		TEST_ASSERT(res != nullptr && res->status == 413,
+			"body above MEMBRANE_SERVER_MAX_BODY_BYTES gets 413");
+	}
+}
+
 static void	test_chat_invalid_json(void)
 {
 	httplib::Client	cli("127.0.0.1", TEST_PORT);
@@ -796,6 +877,8 @@ int	main(void)
 	test_chat_stream_missing_messages_still_400();
 	test_chat_stream_malformed_message_still_400();
 	test_chat_malformed_message_shape();
+	test_browser_guard_pure();
+	test_browser_guard_http();
 	test_chat_tools_rejected();
 	test_chat_tool_choice_rejected();
 	test_chat_response_format_json_rejected();

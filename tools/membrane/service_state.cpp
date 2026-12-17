@@ -86,7 +86,25 @@ membrane_service_probe_t	membrane_probe_service(void)
 
 	if (!ran || print_result.exit_code == 127)
 		probe.manager_available = false;
-	else if (print_result.exit_code == 0)
+	else if (print_result.exit_code != 0)
+	{
+		/* Stability audit (2026-12): `service install` only WRITES the
+		 * plist; the job is bootstrapped (loaded) by `service start`.
+		 * `launchctl print` therefore fails for a freshly installed,
+		 * never-started service -- treating that as "not installed" made
+		 * `membrane service start` refuse to run after every fresh
+		 * install (seen in the macos-metal-smoke CI log, hidden there by
+		 * continue-on-error). A MEMBRANE-managed plist on disk IS an
+		 * installed service, just not loaded yet. */
+		struct stat	st;
+
+		if (stat(membrane_launchd_plist_path().c_str(), &st) == 0)
+		{
+			probe.installed = true;
+			probe.active_state_raw = "not loaded";
+		}
+	}
+	else
 	{
 		probe.installed = true;
 		std::istringstream	iss(print_result.stdout_output);
@@ -122,7 +140,15 @@ membrane_service_probe_t	membrane_probe_service(void)
 	bool	ran = membrane_run_subprocess({"schtasks", "/query", "/tn",
 			membrane_task_name(), "/fo", "list", "/v"}, &query_result, 5);
 
-	if (!ran || query_result.exit_code == 1)
+	/* Stability audit (2026-12): schtasks exits 1 both for a generic error
+	 * and -- the common case -- for "the task does not exist". Treating
+	 * exit 1 as "schtasks unavailable" made `membrane doctor` warn that
+	 * Task Scheduler cannot work on every stock Windows machine without a
+	 * MEMBRANE task (while still suggesting `membrane service install`),
+	 * and let `service start` bypass the not-installed guidance. If
+	 * schtasks.exe could be started at all, the manager is available;
+	 * any non-zero query result means our task is not installed. */
+	if (!ran || query_result.spawn_failed)
 		probe.manager_available = false;
 	else if (query_result.exit_code == 0)
 	{

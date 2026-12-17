@@ -117,6 +117,8 @@ ok "/v1/chat/completions"
 HDRS="$(curl -sS -D - -o /dev/null -H 'Origin: http://evil.example' "http://127.0.0.1:$PORT/v1/models")"
 echo "$HDRS" | grep -qi 'access-control-allow-origin' && fail "server sent a CORS header"
 ok "no CORS header"
+python3 "$(dirname "$0")/client-compat/check-nonstream-disconnect.py" --port "$PORT" --model "$NAME" 	|| fail "non-streaming request kept decoding after its client disconnected"
+ok "non-streaming disconnect cancels generation (or inconclusive, see output)"
 
 if [ -n "${ACCEPT_OPENAI:-}" ]; then
 	step "7b. official Python openai SDK (models.list, chat, streaming) against the packaged server"

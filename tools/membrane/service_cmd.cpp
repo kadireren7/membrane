@@ -651,7 +651,16 @@ static int	cmd_status(bool want_json)
 		}
 	}
 	else
-		load_state = "not-found";
+	{
+		/* Installed (plist written by `service install`) but not yet
+		 * bootstrapped by `service start` -- see the matching comment in
+		 * service_state.cpp's membrane_probe_service(). */
+		FILE	*plist = fopen(membrane_launchd_plist_path().c_str(), "r");
+
+		load_state = plist != NULL ? "not-loaded" : "not-found";
+		if (plist != NULL)
+			fclose(plist);
+	}
 #elif defined(_WIN32)
 	/* `schtasks /query /fo list /v`'s "Status:" line has real, if
 	 * locale-dependent, values ("Running", "Ready", "Disabled") --
@@ -732,7 +741,8 @@ static int	cmd_status(bool want_json)
 	{
 		json	j;
 
-		j["installed"] = (load_state == "loaded");
+		j["installed"] = (load_state == "loaded" || load_state == "not-loaded");
+		j["load_state"] = load_state;
 		j["active_state"] = active_state;
 		j["sub_state"] = sub_state;
 		j["main_pid"] = main_pid;
@@ -745,7 +755,10 @@ static int	cmd_status(bool want_json)
 	{
 		printf("Service:\n");
 		printf("  installed: %s\n",
-			load_state == "loaded" ? "yes" : "no");
+			load_state == "loaded" ? "yes"
+			: load_state == "not-loaded"
+				? "yes (not loaded yet -- run `membrane service start`)"
+				: "no");
 		printf("  state: %s (%s)\n", active_state.c_str(),
 			sub_state.c_str());
 		if (main_pid != "0")

@@ -566,6 +566,32 @@ jobs:
               --output-on-failure -R '^test_stream_queue$'
           fi
 
+  # Stability audit (2026-12): test_quant_simd_parity is only built with
+  # MEMBRANE_ENABLE_LLAMA=ON (it needs ggml as its oracle) and the
+  # historical failure was reported only for build-release-cpu (configured
+  # with SOURCE_DATE_EPOCH set), a configuration no CI job ran. It did not
+  # reproduce on current code in three Release configurations on GitHub's
+  # Ubuntu runner (native, SOURCE_DATE_EPOCH/SSE-only, -ffp-contract=off;
+  # audit runs 49955173024 and 49955620362). This job keeps the release
+  # configuration (SOURCE_DATE_EPOCH + MEMBRANE_PORTABLE_CPU) gated.
+  quant-parity-release:
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          submodules: recursive
+          persist-credentials: false
+      - name: Install dependencies
+        run: sudo apt-get update && sudo apt-get install -y cmake libcurl4-openssl-dev zlib1g-dev
+      - name: Configure (Release, llama enabled)
+        run: SOURCE_DATE_EPOCH=$(git log -1 --format=%ct) cmake -S . -B build-rel -DCMAKE_BUILD_TYPE=Release -DMEMBRANE_ENABLE_LLAMA=ON -DMEMBRANE_PORTABLE_CPU=ON
+      - name: Build parity tests
+        run: cmake --build build-rel -j 2 --target test_quant_simd_parity
+      - name: Run test_quant_simd_parity (Release)
+        run: ctest --test-dir build-rel -R '^test_quant_simd_parity$' --output-on-failure
+
   build-and-test:
     runs-on: ubuntu-latest
     strategy:
@@ -719,7 +745,7 @@ jobs:
       - name: CPU configure
         run: |
           cmake -S . -B build-cpu-install \
-            -DMEMBRANE_ENABLE_LLAMA=ON -DCMAKE_BUILD_TYPE=Release
+            -DMEMBRANE_ENABLE_LLAMA=ON -DCMAKE_BUILD_TYPE=Release -DMEMBRANE_PORTABLE_CPU=ON
 
       # -j2, not unbounded -j: GitHub-hosted standard runners have 2
       # vCPUs / ~7 GiB RAM, and llama.cpp's largest translation units
@@ -975,6 +1001,19 @@ jobs:
       # docs/install.md and results/release-artifacts/manifest.json).
       - name: CPU build .deb package
         run: cd build-cpu-install && cpack -G DEB
+      # Stability audit (2026-12): the v1.2.0 .debs shipped an SSE2-only
+      # libggml-cpu.so (zero AVX/AVX2 instructions). Gate the packaged CPU
+      # code on the portable AVX2 level: some VEX (ymm) code, no AVX-512.
+      - name: Packaged ggml CPU code is AVX2, never AVX-512
+        run: |
+          LIB=$(find build-cpu-install -name 'libggml-cpu.so*' -type f | head -1)
+          test -n "$LIB"
+          objdump -d --no-show-raw-insn "$LIB" > /tmp/ggml-cpu.dis
+          YMM=$(grep -c 'ymm' /tmp/ggml-cpu.dis || true)
+          ZMM=$(grep -c -E 'zmm|%k[0-7]|%[xy]mm(1[6-9]|2[0-9]|3[01])' /tmp/ggml-cpu.dis || true)
+          echo "$LIB: ymm=$YMM zmm/opmask=$ZMM"
+          test "$YMM" -gt 1000
+          test "$ZMM" -eq 0
 
       - name: Upload CPU .deb artifact
         uses: actions/upload-artifact@v4
@@ -986,7 +1025,7 @@ jobs:
       - name: Vulkan configure
         run: |
           cmake -S . -B build-vulkan-install \
-            -DMEMBRANE_ENABLE_LLAMA=ON -DGGML_VULKAN=ON \
+            -DMEMBRANE_ENABLE_LLAMA=ON -DGGML_VULKAN=ON -DMEMBRANE_PORTABLE_CPU=ON \
             -DCMAKE_BUILD_TYPE=Release
 
       - name: Vulkan build
@@ -1248,7 +1287,11 @@ jobs:
   # level was actually achieved here -- never overclaimed to match this
   # job's own intent.
   macos-metal-smoke:
-    runs-on: macos-14
+    # Stability audit (2026-12): macos-14 hosted runners were retired by
+    # GitHub ("The configuration 'macos-14-arm64-us-default' is not
+    # supported") -- every run of this job was being cancelled before it
+    # started. macos-15 is the current Apple Silicon (arm64) image.
+    runs-on: macos-15
     permissions:
       contents: read
     steps:
@@ -1308,8 +1351,12 @@ jobs:
       # runner has a real, working per-session launchd (gui/<uid>), so
       # this exercises real launchctl bootstrap/kickstart/bootout, not
       # just the pure plist-generation unit tests above.
+      # Stability audit (2026-12): continue-on-error removed. It hid a real
+      # product bug (`service start` refused to run after a fresh
+      # `service install` because "installed" was probed via launchctl
+      # print, which only succeeds once the job is loaded). Fixed in
+      # service_state.cpp; this step now gates.
       - name: Real launchd service lifecycle smoke
-        continue-on-error: true
         run: |
           ./build-metal-smoke/tools/membrane/membrane service install \
             --exec-path "$(pwd)/build-metal-smoke/tools/membrane/membrane"
@@ -1391,6 +1438,69 @@ jobs:
   # iterative real bring-up, deliberately, to see as much real signal
   # as possible per round rather than stopping at the first unknown --
   # removed now that every step is confirmed reliable).
+  # Stability audit (2026-12): Windows GPU investigation. Builds the same
+  # portable ZIP as windows-support-smoke but with llama.cpp's Vulkan
+  # backend (-DGGML_VULKAN=ON), using the LunarG SDK installer exactly as
+  # upstream llama.cpp's own Windows CI does. The hosted runner has no GPU,
+  # so this job only proves the package builds, starts and falls back to
+  # CPU; real GPU validation is done on real hardware from this artifact
+  # (see docs/audits/stability-and-product-review.md). Vulkan needs no
+  # extra install on a user machine beyond the GPU driver.
+  windows-vulkan-package:
+    runs-on: windows-latest
+    permissions:
+      contents: read
+    env:
+      VULKAN_VERSION: 1.4.313.2
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          submodules: recursive
+          persist-credentials: false
+      - name: Install Vulkan SDK
+        shell: pwsh
+        run: |
+          curl.exe -o $env:RUNNER_TEMP/VulkanSDK-Installer.exe -L "https://sdk.lunarg.com/sdk/download/${env:VULKAN_VERSION}/windows/vulkansdk-windows-X64-${env:VULKAN_VERSION}.exe"
+          & "$env:RUNNER_TEMP\VulkanSDK-Installer.exe" --accept-licenses --default-answer --confirm-command install
+          Add-Content $env:GITHUB_ENV "VULKAN_SDK=C:\VulkanSDK\${env:VULKAN_VERSION}"
+          Add-Content $env:GITHUB_PATH "C:\VulkanSDK\${env:VULKAN_VERSION}\bin"
+      - name: Install real curl/zlib dev packages via vcpkg
+        run: |
+          "$VCPKG_INSTALLATION_ROOT/vcpkg" install curl zlib --triplet x64-windows
+      - name: Configure (Vulkan)
+        run: |
+          cmake -S . -B build-vk \
+            -DMEMBRANE_ENABLE_LLAMA=ON -DGGML_VULKAN=ON -DCMAKE_BUILD_TYPE=Release -DMEMBRANE_PORTABLE_CPU=ON \
+            -DCMAKE_TOOLCHAIN_FILE="$VCPKG_INSTALLATION_ROOT/scripts/buildsystems/vcpkg.cmake" \
+            -DVCPKG_TARGET_TRIPLET=x64-windows \
+            -DX_VCPKG_APPLOCAL_DEPS_INSTALL=ON
+      - name: Build
+        run: cmake --build build-vk --config Release -j 2 --target membrane-run membrane
+      - name: Install
+        run: cmake --install build-vk --config Release --prefix "$(pwd)/install-vk"
+      - name: Starts and enumerates devices (no GPU on this runner -- CPU fallback expected)
+        run: |
+          ./install-vk/bin/membrane.exe --version
+          ./install-vk/bin/membrane-run.exe --list-devices || true
+          ls install-vk/bin
+      - name: Build portable ZIP (Vulkan)
+        run: |
+          VER=$(sed -n 's/^# *define MEMBRANE_VERSION "\(.*\)"/\1/p' tools/membrane-run/product_cli.h)
+          SOURCE_DATE_EPOCH=$(git log -1 --format=%ct) python3 scripts/package-portable.py \
+            --os windows --arch x86_64 --version "$VER" \
+            --prefix install-vk --commit "$GITHUB_SHA" --out-dir dist-vk
+          for f in dist-vk/*.zip; do mv "$f" "${f%.zip}_vulkan.zip"; done
+          ls -l dist-vk
+      - name: Upload Windows Vulkan portable ZIP
+        uses: actions/upload-artifact@v4
+        with:
+          name: membrane-windows-x86_64-vulkan
+          path: dist-vk/*.zip
+          if-no-files-found: error
+
   windows-support-smoke:
     runs-on: windows-latest
     permissions:
@@ -1420,7 +1530,7 @@ jobs:
       - name: Configure (CPU-only -- no discrete GPU on this runner)
         run: |
           cmake -S . -B build-windows-smoke \
-            -DMEMBRANE_ENABLE_LLAMA=ON -DCMAKE_BUILD_TYPE=Release \
+            -DMEMBRANE_ENABLE_LLAMA=ON -DCMAKE_BUILD_TYPE=Release -DMEMBRANE_PORTABLE_CPU=ON \
             -DCMAKE_TOOLCHAIN_FILE="$VCPKG_INSTALLATION_ROOT/scripts/buildsystems/vcpkg.cmake" \
             -DVCPKG_TARGET_TRIPLET=x64-windows \
             -DX_VCPKG_APPLOCAL_DEPS_INSTALL=ON

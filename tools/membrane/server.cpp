@@ -202,6 +202,103 @@ static void	send_json_error(httplib::Response &res, int status,
 }
 
 /*
+ * Stability audit (2026-12), browser-facing hardening. This server has
+ * no authentication and is meant to be reachable only by local programs.
+ * Two browser paths reached it anyway (both confirmed against v1.2.0):
+ *
+ *  1. DNS rebinding: a page on attacker.example re-resolves its own name
+ *     to 127.0.0.1 and becomes same-origin with this server; the only
+ *     trace is the Host header ("attacker.example:8642"), which was never
+ *     checked. When bound to loopback, only loopback host names are
+ *     accepted now (421 otherwise).
+ *  2. Blind cross-site POSTs: a page on any origin can send a "simple"
+ *     request (Content-Type text/plain, form, multipart) without a CORS
+ *     preflight. It cannot read the reply, but it could run inference or
+ *     activate/unload/pin models. A request that carries a non-loopback
+ *     Origin and a body that is not application/json is refused (403).
+ *     A browser page cannot send application/json cross-origin without a
+ *     preflight, and this server answers no preflight, so web pages are
+ *     shut out while SDKs, curl and extensions with host permissions
+ *     (which send application/json) keep working.
+ */
+static std::string	lower_ascii(std::string s)
+{
+	for (char &c : s)
+		c = (char)tolower((unsigned char)c);
+	return (s);
+}
+
+/* "localhost", "127.0.0.1", "[::1]", each with an optional ":port". */
+static bool	is_loopback_authority(const std::string &authority)
+{
+	std::string	host = lower_ascii(authority);
+	size_t		colon = host.rfind(':');
+
+	if (colon != std::string::npos && host.find(']', colon) == std::string::npos)
+	{
+		std::string	port = host.substr(colon + 1);
+
+		if (port.empty() || port.find_first_not_of("0123456789") != std::string::npos)
+			return (false);
+		host = host.substr(0, colon);
+	}
+	return (host == "localhost" || host == "127.0.0.1" || host == "[::1]");
+}
+
+static bool	is_loopback_origin(const std::string &origin)
+{
+	std::string	o = lower_ascii(origin);
+	size_t		sep = o.find("://");
+
+	if (sep == std::string::npos)
+		return (false);
+	std::string	scheme = o.substr(0, sep);
+
+	if (scheme != "http" && scheme != "https")
+		return (false);
+	return (is_loopback_authority(o.substr(sep + 3)));
+}
+
+static bool	is_json_content_type(const std::string &content_type)
+{
+	std::string	ct = lower_ascii(content_type);
+	size_t		semi = ct.find(';');
+
+	if (semi != std::string::npos)
+		ct = ct.substr(0, semi);
+	while (!ct.empty() && (ct.back() == ' ' || ct.back() == '\t'))
+		ct.pop_back();
+	return (ct == "application/json");
+}
+
+/* Returns 0 to let the request through, otherwise the HTTP status to
+ * refuse it with (and *code / *why for the JSON error body). */
+int	membrane_server_browser_guard(const std::string &host_header,
+		const std::string &origin_header, const std::string &method,
+		const std::string &content_type, bool loopback_only,
+		std::string *code, std::string *why)
+{
+	if (loopback_only && !host_header.empty()
+		&& !is_loopback_authority(host_header))
+	{
+		*code = "MISDIRECTED_HOST";
+		*why = "this server only answers requests addressed to localhost, "
+			"127.0.0.1 or [::1]";
+		return (421);
+	}
+	if (!origin_header.empty() && !is_loopback_origin(origin_header)
+		&& method != "GET" && method != "HEAD"
+		&& !is_json_content_type(content_type))
+	{
+		*code = "CROSS_ORIGIN_REFUSED";
+		*why = "cross-origin browser requests are not accepted; send the "
+			"body as application/json from a local program";
+		return (403);
+	}
+	return (0);
+}
+
+/*
  * Mega Phase E, PR E2, Section 10-12 of the task: ONE resident-model
  * slot. Everything that used to be the single, global "the loaded
  * model" fields on s_membrane_server_model_state (see PR E1's own
@@ -1440,10 +1537,22 @@ static bool	find_stop_match(const std::string &acc,
 struct s_nonstream_stop_ctx
 {
 	std::string						acc;
-	const std::vector<std::string>	*stops;
+	const std::vector<std::string>	*stops = NULL;	/* NULL/empty: none */
 	std::atomic<bool>				*cancel_flag;
 	bool							matched = false;
 	size_t							match_pos = 0;
+	/* Stability audit (2026-12): client-disconnect cancellation for the
+	 * non-streaming path. A non-streaming request used to keep decoding
+	 * until EOG/max_tokens after its client went away (only streaming
+	 * requests were cancelled). This callback runs on the SAME handler
+	 * thread that owns the request's socket (non-streaming generation is
+	 * synchronous inside the handler), so polling cpp-httplib's
+	 * Request::is_connection_closed() here -- a zero-timeout select() +
+	 * MSG_PEEK probe that never consumes data -- is race-free. It reuses
+	 * the existing per-step cancel_flag check in run_generation(), so
+	 * generation stops at the same safe point as a stop-sequence match. */
+	const httplib::Request			*http_req = NULL;
+	bool							disconnected = false;
 };
 
 static void	nonstream_stop_token_cb(const char *piece, size_t piece_len,
@@ -1455,10 +1564,17 @@ static void	nonstream_stop_token_cb(const char *piece, size_t piece_len,
 	ctx->acc.append(piece, piece_len);
 	size_t	match_pos;
 
-	if (find_stop_match(ctx->acc, *ctx->stops, &match_pos))
+	if (ctx->stops != NULL && !ctx->stops->empty()
+		&& find_stop_match(ctx->acc, *ctx->stops, &match_pos))
 	{
 		ctx->matched = true;
 		ctx->match_pos = match_pos;
+		ctx->cancel_flag->store(true, std::memory_order_relaxed);
+		return ;
+	}
+	if (ctx->http_req != NULL && ctx->http_req->is_connection_closed())
+	{
+		ctx->disconnected = true;
 		ctx->cancel_flag->store(true, std::memory_order_relaxed);
 	}
 }
@@ -2309,14 +2425,16 @@ static void	handle_chat_completions(s_membrane_server_model_state *st,
 	std::atomic<bool>		nonstream_stop_flag{false};
 	s_nonstream_stop_ctx	nonstream_stop_ctx;
 
-	if (!stop_sequences.empty())
-	{
-		nonstream_stop_ctx.stops = &stop_sequences;
-		nonstream_stop_ctx.cancel_flag = &nonstream_stop_flag;
-		gen_req.token_cb = nonstream_stop_token_cb;
-		gen_req.token_cb_ud = &nonstream_stop_ctx;
-		gen_req.cancel_flag = &nonstream_stop_flag;
-	}
+	/* Always wired now (stability audit): besides stop sequences, the
+	 * callback polls for a disconnected client -- see
+	 * s_nonstream_stop_ctx. The accumulated text is only used when a stop
+	 * sequence matched; otherwise gen_res.text is the response, as before. */
+	nonstream_stop_ctx.stops = &stop_sequences;
+	nonstream_stop_ctx.cancel_flag = &nonstream_stop_flag;
+	nonstream_stop_ctx.http_req = &req;
+	gen_req.token_cb = nonstream_stop_token_cb;
+	gen_req.token_cb_ud = &nonstream_stop_ctx;
+	gen_req.cancel_flag = &nonstream_stop_flag;
 	/* Mega Phase E, PR E1, Section 4 of the task: explicit request
 	 * lifecycle for the non-streaming path too -- a plain local (this
 	 * function has no concurrent reader of its own request's state,
@@ -2335,10 +2453,29 @@ static void	handle_chat_completions(s_membrane_server_model_state *st,
 		 * needed. */
 		decode_concurrency_ticket_t	decode_ticket(&st->decode_gate);
 
-		req_state = membrane_request_state_t::ACTIVE;
-		membrane_session_generate(&local_session, gen_req, &gen_res);
+		/* A client that disconnected while this request waited for a
+		 * decode slot is not served at all: no prompt decode, no
+		 * generation. Checked after admission so accounting is unchanged
+		 * (the ticket and the resident-slot counter are released on the
+		 * normal path below). */
+		if (req.is_connection_closed())
+			nonstream_stop_ctx.disconnected = true;
+		else
+		{
+			req_state = membrane_request_state_t::ACTIVE;
+			membrane_session_generate(&local_session, gen_req, &gen_res);
+		}
 	}
 	decode_slot_exit(slot);
+	if (nonstream_stop_ctx.disconnected)
+	{
+		/* Nobody is left to read a response: not an error, and not a
+		 * stop-sequence completion. */
+		req_state = membrane_request_state_t::CANCELLED;
+		(void)req_state;
+		res.status = 499;
+		return ;
+	}
 	/* A stop-sequence match sets gen_req.cancel_flag, so gen_res.cancelled
 	 * is true here too (ok is unaffected -- see runtime_session.h's own
 	 * doc comment) -- never treated as a real failure: a stop match is a
@@ -2550,6 +2687,29 @@ int	membrane_server_run(const membrane_server_options_t &opts)
 	 * this: a second instance now correctly fails with EADDRINUSE. */
 	svr.set_socket_options([](socket_t sock)
 		{ httplib::set_socket_opt(sock, SOL_SOCKET, SO_REUSEADDR, 1); });
+
+	/* Stability audit (2026-12): see membrane_server_browser_guard(). */
+	svr.set_payload_max_length(MEMBRANE_SERVER_MAX_BODY_BYTES);
+	{
+		const bool	loopback_only = (bind == "127.0.0.1" || bind == "localhost");
+
+		svr.set_pre_routing_handler([loopback_only](const httplib::Request &rq,
+				httplib::Response &rs)
+			{
+				std::string	code;
+				std::string	why;
+				int			status = membrane_server_browser_guard(
+						rq.get_header_value("Host"),
+						rq.get_header_value("Origin"), rq.method,
+						rq.get_header_value("Content-Type"), loopback_only,
+						&code, &why);
+
+				if (status == 0)
+					return (httplib::Server::HandlerResponse::Unhandled);
+				send_json_error(rs, status, code, why);
+				return (httplib::Server::HandlerResponse::Handled);
+			});
+	}
 
 	svr.Get("/health", handle_health);
 	svr.Get("/v1/models", [&](const httplib::Request &rq,

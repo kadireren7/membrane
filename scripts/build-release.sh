@@ -96,6 +96,7 @@ build_one() {
 	if ! cmake -S "$REPO_ROOT" -B "$build_dir" \
 		-DCMAKE_BUILD_TYPE=Release \
 		-DMEMBRANE_ENABLE_LLAMA=ON \
+		-DMEMBRANE_PORTABLE_CPU=ON \
 		-DGGML_VULKAN="$vulkan_flag" \
 		>"/tmp/build-release-$variant-configure.log" 2>&1; then
 		echo "build-release.sh: configure failed for $variant, see /tmp/build-release-$variant-configure.log" >&2

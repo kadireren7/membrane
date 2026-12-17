@@ -470,6 +470,38 @@ add_subdirectory(tools/membrane-kv-workingset-sim)
 # dependency, built unconditionally.
 add_subdirectory(tools/membrane-kv-exact-sim)
 
+# Stability audit (2026-12): portable CPU instruction set for packages.
+# Left alone, ggml picks the CPU code it compiles from the BUILD machine:
+#  * GGML_NATIVE (default) = -march=native / the build host's /arch level.
+#    On GitHub-hosted runners that varies run to run: the v1.2.0 Windows
+#    ZIP happened to contain AVX2 code only, but a CI build of the same
+#    source on 2026-12-17 contained 15,115 AVX-512 (EVEX) instructions in
+#    ggml-cpu.dll -- a package that crashes with an illegal instruction on
+#    any CPU without AVX-512 (most consumer Intel chips).
+#  * When SOURCE_DATE_EPOCH is set at configure time (scripts/build-
+#    release.sh sets it for reproducible .debs), ggml turns GGML_NATIVE off
+#    AND disables every x86 extension: the v1.2.0 Linux .debs ship a
+#    libggml-cpu.so with zero AVX/AVX2 instructions (SSE2 only), i.e. far
+#    slower CPU inference than the hardware supports.
+# MEMBRANE_PORTABLE_CPU=ON pins x86-64 packages to AVX2+FMA+F16C (every
+# Intel CPU since Haswell/2013 and AMD since Zen/2017 -- not low-power
+# Atom-class chips such as some Celeron/Pentium Silver parts, which have
+# no AVX at all), never AVX-512, independent of the build machine. Off by
+# default so source builds keep tuning for the machine they run on.
+option(MEMBRANE_PORTABLE_CPU
+  "Pin packaged x86-64 builds to AVX2/FMA/F16C (no native tuning, no AVX-512)" OFF)
+if(MEMBRANE_PORTABLE_CPU AND CMAKE_SYSTEM_PROCESSOR MATCHES "^(x86_64|AMD64|amd64)$")
+  set(GGML_NATIVE OFF CACHE BOOL "" FORCE)
+  foreach(_membrane_isa GGML_SSE42 GGML_AVX GGML_AVX2 GGML_FMA GGML_F16C GGML_BMI2)
+    set(${_membrane_isa} ON CACHE BOOL "" FORCE)
+  endforeach()
+  foreach(_membrane_isa GGML_AVX_VNNI GGML_AVX512 GGML_AVX512_VBMI
+      GGML_AVX512_VNNI GGML_AVX512_BF16 GGML_AMX_TILE GGML_AMX_INT8 GGML_AMX_BF16)
+    set(${_membrane_isa} OFF CACHE BOOL "" FORCE)
+  endforeach()
+  message(STATUS "MEMBRANE_PORTABLE_CPU: ggml CPU code pinned to AVX2/FMA/F16C")
+endif()
+
 if(MEMBRANE_ENABLE_LLAMA)
   enable_language(CXX)
   if(NOT EXISTS ${CMAKE_SOURCE_DIR}/third_party/llama.cpp/CMakeLists.txt)

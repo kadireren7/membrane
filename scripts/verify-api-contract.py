@@ -96,7 +96,7 @@ def _c2():
 	# this file that are env-var NAMES, not error codes (confirmed by
 	# manual audit: as of this phase, exactly the three MEMBRANE_MAX_*
 	# getenv() keys -- see server.cpp's own membrane_max_*() functions).
-	NON_CODE_CONSTANTS = {"MEMBRANE_MAX_CONCURRENT_DECODE",
+	NON_CODE_CONSTANTS = {"HEAD", "MEMBRANE_MAX_CONCURRENT_DECODE",
 		"MEMBRANE_MAX_PENDING_CHAT_REQUESTS", "MEMBRANE_MAX_RESIDENT_MODELS"}
 	text = SERVER_CPP.read_text()
 	codes_in_code = set(re.findall(r'"([A-Z_]{4,})"', text)) - NON_CODE_CONSTANTS

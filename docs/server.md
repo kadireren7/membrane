@@ -255,6 +255,23 @@ following request (streaming or not) to the same server works
 correctly immediately afterward — no leaked lock, no leaked thread, no
 corrupted session state.
 
+**Non-streaming cancellation (stability audit, 2026-12):** before this
+change a non-streaming request kept decoding until EOG or `max_tokens`
+after its client disconnected (observed against v1.2.0 by the
+translate.js bridge: `/v1/status` stayed `generating` for ~7 s after
+the client timed out). Non-streaming generation runs synchronously on
+the request's own handler thread, so its per-token callback now polls
+`cpp-httplib`'s `Request::is_connection_closed()` (a zero-timeout,
+non-consuming socket probe) and sets the same per-request cancel flag
+the decode loop already checks before every step. A request whose client
+disconnected while it waited for a decode slot is not decoded at all
+once the slot is granted. Prompt prefill is not interruptible (bounded
+by the prompt length). A client that half-closes its socket
+(`shutdown(SHUT_WR)`) right after sending the request is treated as
+disconnected; common HTTP clients do not do this. Regression check:
+`scripts/client-compat/check-nonstream-disconnect.py`, run by
+`scripts/package-acceptance.sh` on every packaged OS in CI.
+
 **UTF-8 safety:** a single generated token's own bytes do not always
 align to a complete UTF-8 character (common for CJK/emoji/accented
 text) — an internal accumulator holds back an incomplete trailing byte
@@ -515,6 +532,10 @@ SSE `data: {"error": {...}}` event — see "Streaming" above.
 | 503 | `MODEL_SWITCH_BUSY` | a switch to a different model was requested, but a request against the currently-loaded model is still decoding and didn't drain within a bounded (~5s) wait (PR E1) — the current model is left fully intact and still serving; retry shortly |
 | 503 | `RESIDENCY_EXHAUSTED` | multi-model residency (PR E2): every resident slot is either pinned or actively generating, so no slot is available to load a not-yet-resident model — see "Multi-model residency" above |
 | 409 | `MODEL_NOT_RESIDENT` | multi-model residency (PR E2): `POST /membrane/v1/models/pin`/`.../unpin` (and, Milestone J, `.../unload`) was called for a model that is not currently resident — these only apply to an already-loaded model |
+| 421 | `MISDIRECTED_HOST` | stability audit (2026-12): while bound to loopback, the request's `Host` was not `localhost`, `127.0.0.1` or `[::1]` — the DNS-rebinding signature (see docs/security-model.md); applies to every route |
+| 403 | `CROSS_ORIGIN_REFUSED` | stability audit (2026-12): a non-GET request carried a non-loopback `Origin` and a body that is not `application/json` — a blind cross-site browser POST; applies to every route |
+| 413 | (no JSON body) | the request body exceeded 8 MiB (the server.h body cap), refused before parsing |
+| 499 | (no body) | stability audit (2026-12): a non-streaming client disconnected; generation was cancelled. Nobody receives this status, it only appears in server-side accounting |
 | 409 | `MODEL_PINNED` | Milestone J: `POST /membrane/v1/models/unload` named a pinned model — never unloaded silently; unpin it first |
 | 409 | `MODEL_BUSY` | Milestone J: `POST /membrane/v1/models/unload` named a model with a generation in flight — refused, never waited on; retry once it is idle |
 
@@ -608,12 +629,6 @@ claimed "tested".
   usage pattern (a single long-lived local backend, not a multi-tenant
   service under memory pressure from many idle models). Candidate for
   v0.5+.
-- A queued (not yet generating) request cannot be individually
-  cancelled by its own client disconnecting — cancellation (PR B2) only
-  covers a request that is ALREADY streaming/generating. A request still
-  waiting on the generation mutex has no separate polling point to
-  detect a dead client; implementing one would need a materially more
-  complex architecture for a rare case (this server has no continuous
-  batching, so the wait is normally short). Evaluated for PR B3,
-  deliberately deferred with this disclosure rather than silently
-  assumed to work.
+- A request waiting for a decode slot is not woken when its client
+  disconnects; it notices once the slot is granted and then exits
+  without decoding anything (see "Non-streaming cancellation" above).
