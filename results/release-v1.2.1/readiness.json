@@ -1,0 +1,100 @@
+{
+  "schema_version": 1,
+  "version": "1.2.1",
+  "label": "REAL",
+  "summary": "Patch release from the 2026-12 stability audit (PR #100): non-streaming cancellation, browser-facing server guard, portable AVX2 packages, macOS/Windows service fixes, planner GPU selection. Evidence below is labeled per item.",
+  "semver_rationale": "Bug fixes only. No API route, --json field or config key removed or renamed. New error responses (421 MISDIRECTED_HOST, 403 CROSS_ORIGIN_REFUSED, 413) only affect requests no documented client sends. Packages now require AVX2 on x86-64; documented in docs/support-matrix.md.",
+  "fixes": [
+    {
+      "id": "D1",
+      "title": "non-streaming generation cancelled on client disconnect",
+      "label": "REAL",
+      "evidence": "Windows laptop (Ryzen 7 260): v1.2.0 kept decoding 20.1 s after disconnect, fixed CI build stopped 0.11 s after; scripts/client-compat/check-nonstream-disconnect.py PASS in windows-support-smoke CI"
+    },
+    {
+      "id": "D2",
+      "title": "DNS-rebinding Host and blind cross-site POST refused; 8 MiB body cap",
+      "label": "REAL",
+      "evidence": "reproduced against v1.2.0 on real Windows; regression tests in tools/membrane/test_server.cpp (pure + HTTP) run in CI"
+    },
+    {
+      "id": "D3",
+      "title": "Linux .deb CPU code pinned to AVX2",
+      "label": "REAL",
+      "evidence": "machine-code scan: v1.2.0 membrane-cpu .deb libggml-cpu.so had 0 AVX/AVX2 instructions; packaging-smoke now gates on AVX2 present, AVX-512 absent"
+    },
+    {
+      "id": "D4",
+      "title": "Windows ZIP CPU code pinned to AVX2",
+      "label": "REAL",
+      "evidence": "CI build before the fix: 15,115 AVX-512 instructions in ggml-cpu.dll; after: 0 AVX-512, 30,343 AVX/AVX2"
+    },
+    {
+      "id": "D5",
+      "title": "macOS service start after fresh install",
+      "label": "SOURCE_ANALYSIS",
+      "evidence": "CI log of run 38127916413 showed the failure; launchd lifecycle step in macos-metal-smoke gates again (macos-15)"
+    },
+    {
+      "id": "D6",
+      "title": "Windows Task Scheduler probe",
+      "label": "REAL",
+      "evidence": "doctor WARN reproduced on real Windows 11 with v1.2.0"
+    },
+    {
+      "id": "D7",
+      "title": "plan/observe prefer discrete GPU",
+      "label": "REAL",
+      "evidence": "Vulkan CI build on Radeon 780M + RTX 5060 laptop: plan/observe report the RTX 5060 after the fix"
+    },
+    {
+      "id": "D8",
+      "title": "plan header names installed variant",
+      "label": "REAL",
+      "evidence": "same laptop"
+    }
+  ],
+  "package_matrix": {
+    "official_linux_amd64_deb": {
+      "state": "VALIDATED_CI",
+      "note": "membrane_1.2.1_amd64.deb + membrane-cpu, built by scripts/build-release.sh --backend both in the release-candidate-smoke CI job from the release commit"
+    },
+    "windows_package": {
+      "state": "VALIDATED_CI",
+      "artifact": "membrane_1.2.1_windows_x86_64.zip",
+      "signed": false,
+      "note": "windows-support-smoke CI job; the v1.2.0 ZIP was also exercised on real Windows 11 hardware during the audit"
+    },
+    "macos_package": {
+      "state": "VALIDATED_CI",
+      "artifact": "membrane_1.2.1_macos_arm64.tar.gz",
+      "signed": false,
+      "notarized": false,
+      "note": "macos-metal-smoke CI job (macos-15)"
+    },
+    "real_upgrade_test": {
+      "label": "REAL",
+      "result": "On the audit laptop (Windows 11), the real v1.2.0 registry (models.json) and config/server.json created by the official v1.2.0 ZIP were byte-IDENTICAL (SHA-256) after 13 read-only commands run with the fixed CI build (--version, status screen, doctor, models, models available, models recommend, plan, observe, advise, apply without --yes, adaptive status, model list, status). apply exited 4 because no server was running, so there was nothing to apply. The fixed build is the PR #100 CI artifact (version string still 1.2.0), not the final 1.2.1 package."
+    }
+  },
+  "not_reproduced": {
+    "test_quant_simd_parity_release_failure": "passes in native, SOURCE_DATE_EPOCH/SSE2-only and -ffp-contract=off Release builds on current code (CI runs 49955173024, 49955620362); gated by quant-parity-release"
+  },
+  "security": {
+    "cors_headers": "none",
+    "default_bind": "127.0.0.1",
+    "host_guard": "421 for non-loopback Host while loopback-bound",
+    "cross_origin_guard": "403 for non-GET foreign-Origin non-JSON bodies"
+  },
+  "known_limitations": [
+    "macOS and Windows archives are unsigned and not notarized",
+    "macOS and Windows packages are hosted-CI validated; the Windows ZIP was also run on one real laptop",
+    "Windows GPU (Vulkan): one short real run on one RTX 5060 laptop (28/28 layers on GPU, nvidia-smi evidence); not validated on other GPUs or for long use",
+    "adaptive pressure behavior is validated by a synthetic timeline",
+    "Ollama and vLLM were tested against mock servers, not live daemons",
+    "no multi-GPU execution or distributed orchestration",
+    "prompt prefill cannot be cancelled",
+    "Vulkan free-VRAM on Windows does not reflect other processes' usage",
+    "x86-64 packages require AVX2/FMA/F16C"
+  ]
+}

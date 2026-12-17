@@ -1,5 +1,22 @@
 # Changelog
 
+## [1.2.1] — 2026-12-17 — stability and packaging fixes
+
+Patch over v1.2.0 (API v1, `--json` shapes, `server.json` and data locations
+unchanged). Release notes: [docs/release-v1.2.1.md](docs/release-v1.2.1.md);
+audit: [docs/audits/stability-and-product-review.md](docs/audits/stability-and-product-review.md).
+
+- Non-streaming generation is cancelled when its client disconnects.
+- Server refuses DNS-rebinding `Host` headers (421) and blind cross-site
+  non-JSON POSTs (403); request bodies capped at 8 MiB (413).
+- Packages pinned to AVX2/FMA/F16C via `MEMBRANE_PORTABLE_CPU` (v1.2.0 `.deb`
+  CPU code was SSE2-only; Windows CI builds could pick up AVX-512).
+- macOS `service start` after a fresh `service install`; CI launchd test gates
+  again on `macos-15`.
+- Windows `doctor` no longer reports Task Scheduler as unavailable.
+- `plan`/`observe` describe the discrete GPU inference uses; `plan` names the
+  installed variant.
+
 ## [1.2.0] — 2026-10-11 — macOS and Windows as real product platforms
 
 Additive over v1.1.0 (API v1, `--json` shapes, `server.json` and Linux data
