@@ -24,6 +24,7 @@
 #include "advise_cmd.h"
 #include "adaptive_cmd.h"
 #include "workload_cmd.h"
+#include "calibrate_cmd.h"
 #include "ui.h"
 #include "dashboard_cmd.h"
 #include "models_cmd.h"
@@ -70,7 +71,7 @@ static void	print_usage(FILE *out)
 	fprintf(out, "Serve to apps:                  serve | service ... "
 		"(OpenAI-compatible API, loopback only)\n");
 	fprintf(out, "Share it between apps:          budget   profile   "
-		"workloads\n\n");
+		"workloads   calibrate (opt-in)\n\n");
 	fprintf(out, "Human output is the default; add --json for machines and "
 		"--verbose for every detail. Docs: docs/quickstart.md, "
 		"docs/cli-reference.md\n\n");
@@ -124,6 +125,9 @@ static void	print_usage(FILE *out)
 		"queue, concurrency) and client keys\n");
 	fprintf(out, "  membrane workloads                 what the running server "
 		"is doing now: running, queued, reserved\n");
+	fprintf(out, "  membrane calibrate MODEL|status|clear\n"
+		"                                     OPT-IN: measure a model's memory "
+		"and speed on this computer (~1 min)\n");
 	fprintf(out, "  membrane adaptive status|enable|disable\n"
 		"                                     OPT-IN bounded runtime "
 		"adaptation (off by default; see adaptive options)\n");
@@ -384,6 +388,12 @@ static int	membrane_main(int argc, char **argv)
 		std::vector<std::string>	run_args(args.begin() + 1, args.end());
 
 		return (membrane_run_cmd_dispatch(run_args, want_json));
+	}
+	if (args[0] == "calibrate")
+	{
+		std::vector<std::string>	cal_args(args.begin() + 1, args.end());
+
+		return (membrane_calibrate_cmd_dispatch(cal_args, want_json));
 	}
 	if (args[0] == "budget" || args[0] == "profile" || args[0] == "workloads")
 	{

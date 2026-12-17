@@ -68,11 +68,17 @@ decisions.
 
 | Reserved item | How it is estimated | Provenance label |
 |---|---|---|
-| model weights | `llama_model_size()` of the loaded model, split between RAM and VRAM by the share of layers offloaded | `estimated: loaded tensor bytes, split by offloaded layers` |
-| one request | f16 KV cache for (prompt bytes + `max_tokens` + 8) tokens, capped at the model's context; a token is never shorter than a byte, so this is an upper bound for the KV cache | `estimated upper bound: f16 KV cache ...; compute buffers not included` |
+| model weights | `llama_model_size()` of the loaded model, split between RAM and VRAM by the share of layers offloaded; with a matching calibration, the measured RAM figure if larger | `estimated: loaded tensor bytes, split by offloaded layers` / `calibrated <date>: ...` |
+| one request | f16 KV cache for (prompt bytes + `max_tokens` + 8) tokens, capped at the model's context; a token is never shorter than a byte, so this is an upper bound for the KV cache. With a matching calibration, the measured fit (KV + compute buffers) +10% if larger | `estimated upper bound: f16 KV cache ...; compute buffers not included` / `calibrated <date>: ...` |
 
 Known gaps, stated plainly:
 
+- **Tensor bytes are not process memory.** On the one machine measured
+  (CPU build, Qwen2.5-1.5B Q4_K_M), the loaded model took 1,570 MiB of
+  process memory against 1,060 MiB of tensor bytes, so an uncalibrated
+  1.5 GB budget was exceeded by 162 MiB. Run `membrane calibrate MODEL`
+  to reserve the measured figure ([calibration.md](calibration.md)), or
+  keep generous `--keep-free-ram` headroom.
 - **Compute buffers are not counted** (llama.cpp's scratch memory per
   context, often tens to hundreds of MiB). That is why `--keep-free-ram` /
   `--keep-free-vram` exist; keep some headroom.

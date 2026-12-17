@@ -15,6 +15,9 @@
 #else
 # include <sys/resource.h>
 #endif
+#ifdef __APPLE__
+# include <mach/mach.h>
+#endif
 
 /* membrane_runtime_nll()/membrane_runtime_compare_logits() (runtime_
  * core.c) can in principle propagate a NaN/Infinity into logit_rel_l2/
@@ -90,12 +93,38 @@ void	membrane_kv_store_read_rss(membrane_kv_store_rss_t *out)
 	PROCESS_MEMORY_COUNTERS	pmc;
 
 	if (GetProcessMemoryInfo(GetCurrentProcess(), &pmc, sizeof(pmc)))
+	{
 		out->ru_maxrss_kb = (uint64_t)(pmc.PeakWorkingSetSize / 1024);
+		/* v1.3: Windows has no /proc; the working set is its current-RSS
+		 * analogue, so the snapshot fields are no longer always 0 here. */
+		out->vm_rss_kb = (uint64_t)(pmc.WorkingSetSize / 1024);
+		out->vm_hwm_kb = (uint64_t)(pmc.PeakWorkingSetSize / 1024);
+		out->proc_status_ok = 1;
+	}
 #else
 	struct rusage	ru;
 
 	if (getrusage(RUSAGE_SELF, &ru) == 0)
+# ifdef __APPLE__
+		/* macOS reports ru_maxrss in BYTES (Linux: kB). */
+		out->ru_maxrss_kb = (uint64_t)ru.ru_maxrss / 1024;
+# else
 		out->ru_maxrss_kb = (uint64_t)ru.ru_maxrss;
+# endif
+# ifdef __APPLE__
+	{
+		mach_task_basic_info_data_t	info;
+		mach_msg_type_number_t		n = MACH_TASK_BASIC_INFO_COUNT;
+
+		if (task_info(mach_task_self(), MACH_TASK_BASIC_INFO,
+				(task_info_t)&info, &n) == KERN_SUCCESS)
+		{
+			out->vm_rss_kb = (uint64_t)(info.resident_size / 1024);
+			out->vm_hwm_kb = (uint64_t)(info.resident_size_max / 1024);
+			out->proc_status_ok = 1;
+		}
+	}
+# endif
 #endif
 }
 

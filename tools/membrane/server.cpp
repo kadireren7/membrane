@@ -37,6 +37,8 @@
 #include "adaptive_controller.h"
 #include "structured_output.h"
 #include "workload_engine.h"
+#include "calibration.h"
+#include "server_runtime.h"
 #include "sha256.h"
 
 #include <chrono>
@@ -341,6 +343,7 @@ struct s_model_slot
 	bool						model_loaded = false;
 	std::string					loaded_name;
 	membrane_model_session_t	session;
+	s_membrane_calib_key		calib_key;	/* v1.3: set at load */
 	std::string					cached_chat_template;	/* valid iff
 										 * model_loaded is true and refers
 										 * to `loaded_name` -- see PR E1's
@@ -678,6 +681,86 @@ static void	apply_device_budget(membrane_run_opts_t *o)
 		pol.budget.reserved_device_memory_bytes, d);
 }
 
+/* v1.3 (Milestone Q): the identity a calibration must match to be used
+ * for this loaded model. Same function `membrane calibrate` uses. */
+static s_membrane_calib_key	calib_key_for(const membrane_model_session_t &s,
+				const std::string &path)
+{
+	s_membrane_calib_key	k;
+	membrane_host_meminfo_t	mi;
+	struct stat				sb;
+
+	k.cpu = membrane_calib_cpu_identity();
+	for (size_t i = 0; i < ggml_backend_dev_count(); i++)
+	{
+		ggml_backend_dev_t	d = ggml_backend_dev_get(i);
+
+		if (ggml_backend_dev_type(d) != GGML_BACKEND_DEVICE_TYPE_GPU)
+			continue ;
+		if (!k.gpus.empty())
+			k.gpus += "; ";
+		k.gpus += ggml_backend_dev_description(d);
+	}
+	membrane_read_host_meminfo(&mi);
+	k.ram_gib = mi.ok ? (mi.total_bytes + (1ull << 29)) >> 30 : 0;
+	k.backend = (s.loaded_gpu_layers > 0 && !s.device_storage.empty())
+		? ggml_backend_dev_name(s.device_storage[0]) : "CPU";
+	k.membrane_version = MEMBRANE_VERSION;
+	k.model_path = path;
+	if (stat(path.c_str(), &sb) == 0)
+	{
+		k.model_bytes = (uint64_t)sb.st_size;
+		k.model_mtime_ns = membrane_stat_mtime_ns(sb);
+	}
+	k.gpu_layers = s.loaded_gpu_layers;
+	return (k);
+}
+
+s_membrane_calib_key	membrane_server_calib_key(
+							const membrane_model_session_t &s,
+							const std::string &path)
+{
+	return (calib_key_for(s, path));
+}
+
+/* calibration.json, reloaded when it changes (checked at most once a
+ * second). An unreadable file is ignored: calibration only refines
+ * estimates, and the theoretical estimate stays in force without it. */
+static bool	find_calibration(const s_membrane_calib_key &k,
+				s_membrane_calib_entry *out)
+{
+	static std::mutex							mtx;
+	static int64_t								stamp = -1;
+	static int64_t								checked_at = -100000;
+	static std::vector<s_membrane_calib_entry>	cached;
+	std::lock_guard<std::mutex>					lock(mtx);
+	int64_t										now = steady_ms();
+
+	if (now - checked_at >= 1000)
+	{
+		std::string	p = membrane_calibration_path();
+		struct stat	sb;
+		int64_t		st = -2;
+
+		checked_at = now;
+		if (!p.empty() && stat(p.c_str(), &sb) == 0)
+			st = membrane_stat_mtime_ns(sb) ^ ((int64_t)sb.st_size << 1);
+		if (st != stamp)
+		{
+			bool		present = false;
+			std::string	err;
+
+			stamp = st;
+			if (!membrane_calibration_load(p, &cached, &present, &err))
+				cached.clear();
+		}
+	}
+	for (const auto &e : cached)
+		if (membrane_calib_key_diff(e.key, k).empty())
+			return (*out = e, true);
+	return (false);
+}
+
 static double	offload_fraction(const membrane_model_session_t &s)
 {
 	int32_t	nl = s.model != NULL ? llama_model_n_layer(s.model) : 0;
@@ -688,15 +771,24 @@ static double	offload_fraction(const membrane_model_session_t &s)
 }
 
 static s_membrane_estimate	model_weight_estimate(
-				const membrane_model_session_t &s)
+				const membrane_model_session_t &s,
+				const s_membrane_calib_key &k)
 {
-	s_membrane_estimate	e;
-	uint64_t			total = s.model != NULL ? llama_model_size(s.model) : 0;
+	s_membrane_estimate		e;
+	s_membrane_calib_entry	cal;
+	uint64_t				total = s.model != NULL ? llama_model_size(s.model) : 0;
 
 	e.known = total > 0;
 	e.device_bytes = (uint64_t)((double)total * offload_fraction(s));
 	e.host_bytes = total - e.device_bytes;
 	e.provenance = "estimated: loaded tensor bytes, split by offloaded layers";
+	if (e.known && find_calibration(k, &cal)
+		&& cal.model_host_bytes > e.host_bytes)
+	{
+		e.host_bytes = cal.model_host_bytes;
+		e.provenance = "calibrated " + cal.measured_at + ": measured process "
+			"memory of the loaded model (RAM); VRAM part estimated";
+	}
 	return (e);
 }
 
@@ -705,11 +797,13 @@ static s_membrane_estimate	model_weight_estimate(
  * never more than the model's context. Compute buffers are NOT included;
  * docs/resource-budgets.md says so. */
 static s_membrane_estimate	request_kv_estimate(
-				const membrane_model_session_t &s, size_t prompt_bytes,
+				const membrane_model_session_t &s,
+				const s_membrane_calib_key &k, size_t prompt_bytes,
 				int max_tokens, int64_t model_max_ctx)
 {
-	s_membrane_estimate	e;
-	model_shape_t		sh;
+	s_membrane_estimate		e;
+	s_membrane_calib_entry	cal;
+	model_shape_t			sh;
 	uint64_t			ctx = (uint64_t)prompt_bytes + (uint64_t)max_tokens + 8;
 	uint64_t			kv;
 
@@ -726,6 +820,16 @@ static s_membrane_estimate	request_kv_estimate(
 	e.host_bytes = kv - e.device_bytes;
 	e.provenance = "estimated upper bound: f16 KV cache for prompt bytes + "
 		"max_tokens; compute buffers not included";
+	/* Milestone Q: a matching local calibration replaces the RAM part with
+	 * the measured context memory (KV + compute buffers) fitted over
+	 * context size, +10%, never below the theoretical figure. */
+	if (e.known && find_calibration(k, &cal))
+	{
+		e.host_bytes = membrane_calib_estimate(cal, ctx, e.host_bytes);
+		e.provenance = "calibrated " + cal.measured_at + ": measured context "
+			"memory fitted over context size, +10% (RAM); VRAM part "
+			"estimated";
+	}
 	return (e);
 }
 
@@ -796,6 +900,12 @@ static void	fill_auto_opts(membrane_run_opts_t *o, const char *model_path,
 	o->quiet = 1;
 	apply_overrides(o, current_overrides());
 	apply_device_budget(o);
+}
+
+void	membrane_server_auto_opts(membrane_run_opts_t *o, const char *model_path,
+			int gen_tokens)
+{
+	fill_auto_opts(o, model_path, gen_tokens);
 }
 
 static int	membrane_kv_precision_name_to_json(int mode,
@@ -941,7 +1051,8 @@ static bool	try_load_one(membrane_runtime_t *rt, s_model_slot *slot,
 	 * host part or other models leave no room): unload, explain. */
 	{
 		s_membrane_budget_decision	d = server_ledger().reserve_model(
-				entry.name, model_weight_estimate(session));
+				entry.name, model_weight_estimate(session,
+					calib_key_for(session, entry.path)));
 
 		if (d.outcome != membrane_admission_t::ADMITTED)
 		{
@@ -955,6 +1066,7 @@ static bool	try_load_one(membrane_runtime_t *rt, s_model_slot *slot,
 		}
 	}
 	slot->session = session;
+	slot->calib_key = calib_key_for(session, entry.path);
 	slot->model_loaded = true;
 	slot->loaded_name = entry.name;
 	return (true);
@@ -2945,6 +3057,7 @@ static void	handle_chat_completions(s_membrane_server_model_state *st,
 	slot->cached_chat_template = tmpl;
 
 	const s_membrane_estimate	req_est = request_kv_estimate(slot->session,
+			slot->calib_key,
 			prompt_text.size(), max_tokens, entry->model_max_context);
 	char	id_buf[64];
 

@@ -149,6 +149,7 @@ not a complete OpenAI API.
 | `membrane budget` | Show or set the RAM/VRAM budget the server and planner stay within. |
 | `membrane profile` | Workload profiles (priority, queue) and client keys for apps. |
 | `membrane workloads` | What the running server is doing: running, queued, reserved. |
+| `membrane calibrate MODEL` | Opt-in: measure the model's memory and speed on this computer. |
 | `membrane run MODEL` | Choose the runtime that fits and say why (`--explain` changes nothing). |
 | `membrane doctor` | Diagnose installation, hardware and service. |
 
@@ -184,7 +185,7 @@ hardware picture but does not execute across multiple GPUs. Details:
 | Start | [Quickstart](docs/quickstart.md) · [Install](docs/install.md) · [CLI reference](docs/cli-reference.md) · [Troubleshooting](docs/troubleshooting.md) |
 | Concepts | [Architecture](docs/architecture.md) · [Planner](docs/planner-v2-foundation.md) · [Observability](docs/observability.md) · [Memory intelligence](docs/memory-intelligence.md) |
 | Control | [Active control](docs/active-control.md) · [Adaptive runtime](docs/adaptive-runtime.md) · [Orchestration](docs/orchestration.md) |
-| Sharing | [Resource budgets](docs/resource-budgets.md) · [Workload profiles and scheduling](docs/workload-profiles.md) · [Structured output](docs/structured-output.md) · [Design](docs/design/workload-engine.md) |
+| Sharing | [Resource budgets](docs/resource-budgets.md) · [Workload profiles and scheduling](docs/workload-profiles.md) · [Calibration](docs/calibration.md) · [Structured output](docs/structured-output.md) · [Design](docs/design/workload-engine.md) |
 | Runtimes and API | [Support matrix](docs/support-matrix.md) · [API contract](docs/api-contract.md) · [Client compatibility](docs/client-compatibility.md) · [Integrations](docs/integrations.md) |
 | Trust | [Security model](docs/security-model.md) · [Model quality](docs/model-quality.md) · [Direct CLI, build options and measured results](docs/direct-cli-and-results.md) |
 | Project | [Brand](docs/brand.md) · [Release v1.2.1](docs/release-v1.2.1.md) · [Changelog](CHANGELOG.md) |
